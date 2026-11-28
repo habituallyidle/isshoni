@@ -399,7 +399,7 @@ func (m *model) list(p paint, cs []inboxCard, lw int) block {
 		switch {
 		case c.app != nil:
 			icon, iconFg, ask, askFg = "◆", th.Orange, fmt.Sprintf("%s #%d", c.app.Why, c.app.Number), th.Orange
-			if c.app.Why == "stale" {
+			if c.app.Why == "unapproved" {
 				askFg = th.Yellow
 			}
 			if askW-1 < width(ask) { // put keeps the last column as the gap; the number goes before the slug is cut

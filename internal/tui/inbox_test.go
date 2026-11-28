@@ -70,8 +70,8 @@ func noticeRepos() []factoryRepo {
 	})
 	st.Standing = []data.FactoryStanding{{Kind: "split", Label: "start it", On: true, Uses: 4}}
 	st.Approvals = data.FactoryApprovals{AsOf: ago(2 * time.Minute), Items: []data.FactoryApproval{
-		{Slug: "demo-import", Number: 9, URL: "https://github.com/example/demo/pull/9", Why: "stale", Since: ago(2 * time.Hour),
-			Text: "its head changed after the approval; a fresh approval is needed (the lander stopped it at 8c1f2a9)"},
+		{Slug: "demo-import", Number: 9, URL: "https://github.com/example/demo/pull/9", Why: "unapproved", Since: ago(2 * time.Hour),
+			Text: "not approved on GitHub: no approving review"},
 		{Slug: "demo-export", Number: 12, URL: "https://github.com/example/demo/pull/12", Why: "new", Since: ago(25 * time.Minute)},
 	}}
 	st.History = []data.FactoryHistory{
@@ -576,7 +576,7 @@ func TestInboxApprovalsAreRowsOfTheirRepositorysGroup(t *testing.T) {
 			t.Fatalf("%q out of order:\n%s", s, out)
 		}
 	}
-	for _, want := range []string{"new #12", "stale #9"} {
+	for _, want := range []string{"new #12", "unap"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the list lacks %q:\n%s", want, out)
 		}
@@ -603,14 +603,14 @@ func TestInboxRightPaneFollowsTheCursorOntoAnApprovalAndShowsItsURLWhole(t *test
 	m := noticeModel(100, 60)
 	onApprove(m, 9)
 	out := plain(m)
-	for _, want := range []string{"demo-import · approve · approval stale 2h ago", "its head changed after the approval", "https://github.com/example/demo/pull/9", "Approve on GitHub"} {
+	for _, want := range []string{"demo-import · approve · not approved, stopped 2h ago", "no approving review", "https://github.com/example/demo/pull/9", "Approve on GitHub"} {
 		if !strings.Contains(out, want) {
-			t.Errorf("the stale approval's message lacks %q:\n%s", want, out)
+			t.Errorf("the unapproved item's message lacks %q:\n%s", want, out)
 		}
 	}
 	onApprove(m, 12)
 	if out := plain(m); !strings.Contains(out, "demo-export · approve · handed over 25m ago") || !strings.Contains(out, "New: handed over, checks green.") ||
-		strings.Contains(out, "approval stale") {
+		strings.Contains(out, "not approved, stopped") {
 		t.Errorf("a new approval says so:\n%s", out)
 	}
 }
