@@ -51,7 +51,7 @@ timeout-py factory/tests/test_home.py 2
 timeout-py factory/tests/test_land.py 5
 timeout-py factory/tests/test_lander.py 2
 timeout-py factory/tests/test_mcp_roles.py 1
-timeout-py factory/tests/test_merge.py 3
+timeout-py factory/tests/test_merge.py 1
 timeout-py factory/tests/test_tech_lead.py 1
 timeout-py factory/tests/test_telemetry.py 1
 timeout-py factory/tests/test_wizard.py 1

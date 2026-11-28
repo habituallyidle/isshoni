@@ -7,12 +7,13 @@ import os
 import random
 import re
 import unittest
+from collections import defaultdict
 from unittest import mock
 
 from test_factory import ROOT, WT, factory
-from test_health import iso
+from test_health import NOW, iso
 from test_lander import GREEN, PENDING, RED, Loop, Sim
-from test_merge import review
+from test_merge import comment, event, review
 
 DEFAULT_SEED = 20261121
 SEED = int(os.environ.get("LANDER_PROPERTY_SEED", DEFAULT_SEED))
@@ -22,8 +23,9 @@ PRS = 4
 STEP = 2000  # seconds between two lander runs: more than the longest patience of a stop (`pending`, 1800)
 SLOW = 8  # pending reads of the checks of a slow pull request after a push: more than `wait` makes in one go (WATCH_INTERVAL // POLL)
 MUTANT_RUNS = 60  # the sequences a mutant test tries
-WEIGHTS = {"handover": 6, "fix": 4, "approve": 4, "commit": 2, "main_moves": 2, "conflict": 2, "red": 2, "green": 1, "pause": 2,
-           "resume": 1, "tick": 1}  # "fix": the lead of a task the lander sent back hands over again
+WEIGHTS = {"handover": 6, "fix": 4, "approve": 4, "approve_draft": 2, "request_changes": 2, "commit": 2, "main_moves": 2, "conflict": 2,
+           "red": 2, "green": 1, "pause": 2, "resume": 1, "tick": 1}  # "fix": the lead of a task the lander sent back hands over again
+BASE = NOW - 100000  # the time of the first verdict or draft-flag change; each next one is a second later
 ARGS = factory.parse_args(["lander"])  # one parser for every run
 
 
@@ -32,25 +34,48 @@ def pending(answer):
 
 
 class Truth(Sim):
-    """Sim with what the property test needs: the reviews carry the head that was approved; a push by the lander makes a
-    merge commit that git would have made (so the real `approved_heads` carries an approval across it), a lead's commit a
-    head with one parent; and the facts the invariants are judged by, recorded at the moment each happens."""
+    """Sim with what the property test needs: the human's verdicts (an approving review or `lgtm`, with whether the pull request
+    was ready when it was given, and a request for changes) and every change of the draft flag, each at the moment it happens
+    and served as GitHub would; and the facts the invariants are judged by, recorded at the moment each happens."""
 
     def __init__(self):
         super().__init__()
-        self.approved_on, self.state, self.first = {}, {}, {}  # n -> head the human approved; n -> task state; n -> first hand-over
-        self.parents, self.under = {}, {}  # lander head -> (old head, tip it merged); lead's head -> the head it was committed on
+        self.verdicts, self.flips, self.t = defaultdict(list), defaultdict(list), 0  # n -> [(time, "review" | "comment", state, ready)]; n -> [(time, event)]
+        self.state, self.first = {}, {}  # n -> task state; n -> first hand-over
+        self.parents = {}  # lander head -> (old head, tip it merged)
         self.red, self.slow, self.leads = set(), set(), 0
-        self.merges, self.updates, self.sent, self.mark = [], [], [], 0  # of this lander run (its first entry in `log`): the facts at each merge, update push and send-back
+        self.merges, self.updates, self.sent, self.flipped, self.mark = [], [], [], [], 0  # of this lander run (its first entry in `log`): the facts at each merge, update push, send-back and draft-flag change
 
     def after(self, n):
         return [PENDING] * (SLOW if n in self.slow else 1) + [RED if n in self.red else GREEN]
 
     def lead_head(self, n):
         self.leads += 1
-        new = f"h{n}c{self.leads}"
-        self.under[new] = self.prs[n]["head"]
-        return new
+        return f"h{n}c{self.leads}"
+
+    def stamp(self):
+        self.t += 1
+        return BASE + self.t
+
+    def flag(self, n, draft):
+        """Set the draft flag of #n, and record the change as GitHub does."""
+        if self.prs[n]["draft"] != draft:
+            self.prs[n]["draft"] = draft
+            self.flips[n].append((self.stamp(), "convert_to_draft" if draft else "ready_for_review"))
+            self.flipped.append(n)
+
+    def counts(self, n):
+        """Whether #n carries an approval that counts: the human's newest verdict, leaving out an approval given while it was a
+        draft, approves."""
+        kept = [state for _, _, state, ready in self.verdicts[n] if state != "APPROVED" or ready]
+        return bool(kept) and kept[-1] == "APPROVED"
+
+    def listed(self, n):
+        """What `gh pr list` shows of the verdicts: the newest review, and each `lgtm` comment."""
+        reviews = [(at, state) for at, kind, state, _ in self.verdicts[n] if kind == "review"]
+        return {**super().listed(n), "latestReviews": [{"state": reviews[-1][1], "submittedAt": iso(reviews[-1][0])}] if reviews else [],
+                "comments": [{"body": "lgtm", "createdAt": iso(at), "authorAssociation": "OWNER"}
+                             for at, kind, *_ in self.verdicts[n] if kind == "comment"]}
 
     def row(self, n, state, at, **extra):
         self.state[n] = state
@@ -75,11 +100,14 @@ class Truth(Sim):
             return []
         p = self.prs[n]
         if kind == "handover" and self.state[n] == "working":
-            p.update(conflicts=[], mergeable=["MERGEABLE"], draft=False, checks=[GREEN], head=self.lead_head(n))
+            p.update(conflicts=[], mergeable=["MERGEABLE"], checks=[GREEN], head=self.lead_head(n))
+            self.flag(n, False)
             self.red.discard(n)
             return [self.row(n, "handed-over", at)]
-        if kind == "approve":
-            self.approved_on[n], p["approved"] = p["head"], True
+        if kind in ("approve", "approve_draft"):  # by a review or by an `lgtm`, as `args[1]` says
+            self.verdicts[n].append((self.stamp(), "comment" if args[1] else "review", "APPROVED", not p["draft"]))
+        elif kind == "request_changes":
+            self.verdicts[n].append((self.stamp(), "review", "CHANGES_REQUESTED", True))
         elif kind == "commit":
             p.update(head=self.lead_head(n), checks=[RED] if n in self.red else [GREEN])
         elif kind == "conflict":
@@ -96,12 +124,6 @@ class Truth(Sim):
             return [self.row(n, "handed-over", at)]
         return []
 
-    def reached(self, n, head):
-        """Whether `head` is what the human approved, or that and clean merges of the default branch by the lander."""
-        while head not in (None, self.approved_on.get(n)) and head in self.parents:
-            head = self.parents[head][0]
-        return head is not None and head == self.approved_on.get(n)
-
     def green(self, n, head):
         reads = [e[3] for e in self.log[self.mark:] if e[0] == "checks" and e[1] == n and e[2] == head]
         return reads[-1] if reads else not pending(self.prs[n]["checks"][0]) and all(c["bucket"] == "pass" for c in self.prs[n]["checks"][0])
@@ -112,14 +134,16 @@ class Truth(Sim):
             return found
         if a[:3] == ["gh", "pr", "merge"]:
             n, p = int(a[3]), self.prs[int(a[3])]
-            self.merges.append({"n": n, "head": a[-1], "approved": self.reached(n, a[-1]), "behind": p["behind"],
+            self.merges.append({"n": n, "head": a[-1], "approved": self.counts(n), "behind": p["behind"],
                                 "green": self.green(n, a[-1]), "draft": p["draft"],
                                 "conflict": bool(p["conflicts"]) or p["mergeable"][0] == "CONFLICTING",
                                 "handed": self.state[n] == "handed-over"})
-        elif a[:3] == ["gh", "pr", "ready"] and "--undo" in a:
+        elif a[:3] == ["gh", "pr", "ready"]:
             n = int(next(x for x in a[3:] if x != "--undo").removeprefix("worktree-t"))
-            self.sent.append({"n": n, "before": [m for m in self.open() if m != n and self.state[m] != "blocked" and self.first[m] < self.first[n]]})
-            self.state[n] = "working"
+            self.flag(n, "--undo" in a)
+            if "--undo" in a:
+                self.sent.append({"n": n, "before": [m for m in self.open() if m != n and self.state[m] != "blocked" and self.first[m] < self.first[n]]})
+                self.state[n] = "working"
         elif a[:2] == ["git", "push"] and cwd and cwd.startswith(WT):
             n = int(os.path.basename(cwd).removeprefix("t"))
             self.updates.append({"n": n, "waiting": [m for m in self.open() if m != n and self.prs[m]["head"] in self.parents
@@ -131,28 +155,16 @@ class Truth(Sim):
         return super().handle(a, cwd)
 
     def truthfully(self, a):
-        """The answers Sim does not give as the modelled world would: the approval path, and git's view of the heads."""
-        last = a[-1]
-        if a[:2] == ["gh", "api"]:
-            if m := re.search(r"pulls/(\d+)/reviews$", last):
-                n = int(m[1])
-                return 0, json.dumps([[review(sha=self.approved_on[n], n=n)] if n in self.approved_on else []]), ""
-            if re.search(r"issues/\d+/comments$", last):
-                return 0, "[[]]", ""
-            if m := re.search(r"pulls/(\d+)/commits$", last):
-                return 0, json.dumps([[{"sha": self.prs[int(m[1])]["head"]}]]), ""
-            if m := re.search(r"/commits/(\S+)$", last):  # a commit's change is its own: no two commits make the same
-                parents = [{"sha": x} for x in self.parents.get(m[1], (self.under.get(m[1], f"p-{m[1]}"),))]
-                return 0, json.dumps({"sha": m[1], "parents": parents, "files": [{"filename": "f", "status": "modified", "patch": f"@@\n+{m[1]}"}]}), ""
-        if a[:4] == ["git", "rev-list", "--parents", "-n"]:
-            return 0, " ".join([last, *self.parents.get(last, (self.under.get(last, f"p-{last}"),))]) + "\n", ""
-        if a[:2] == ["git", "rev-parse"] and last.endswith("^{tree}"):
-            head = last.removesuffix("^{tree}")
-            return 0, "T:" + "+".join(self.parents.get(head, (head,))) + "\n", ""
-        if a[:3] == ["git", "merge-base", "--is-ancestor"] and a[3].startswith("tip"):  # every tip a push merged is on the default branch
-            return 0, "", ""
-        if a[:3] == ["git", "merge-tree", "--write-tree"] and "--name-only" not in a:  # the merge of two heads that merged cleanly
-            return 0, "T:" + "+".join(a[3:]) + "\n", ""
+        """The answers Sim does not give as the modelled world would: the verdicts and the draft-flag events of a pull request."""
+        if a[:2] == ["gh", "api"] and (m := re.search(r"(pulls|issues)/(\d+)/(reviews|comments|events)$", a[-1])):
+            n = int(m[2])
+            if m[3] == "events":
+                found = [event(name, at) for at, name in self.flips[n]]
+            elif m[3] == "reviews":
+                found = [review(state, at, n=n) for at, kind, state, _ in self.verdicts[n] if kind == "review"]
+            else:
+                found = [comment(at=at, login="dev", n=n) for at, kind, *_ in self.verdicts[n] if kind == "comment"]
+            return 0, json.dumps([found]), ""
         return None
 
 
@@ -168,7 +180,7 @@ class Rig(Loop):
 
     def lander(self):
         sim = self.sim
-        sim.merges, sim.updates, sim.sent, sim.mark = [], [], [], len(sim.log)
+        sim.merges, sim.updates, sim.sent, sim.flipped, sim.mark = [], [], [], [], len(sim.log)
         for p in sim.prs.values():  # checks that were pending when the last run ended have finished since
             p["checks"] = [c for c in p["checks"] if not pending(c)] or [p["checks"][-1]]
         self.go("lander", at=self.clock + STEP, seed_tasks=False)
@@ -183,7 +195,7 @@ class Rig(Loop):
         sim = self.sim
         for m in sim.merges:
             if not m["approved"]:
-                return "approved-head", f"#{m['n']} merged at {m['head']}, but the human approved {sim.approved_on.get(m['n'])}"
+                return "approved", f"#{m['n']} merged with no approval that was given while it was ready and has not been withdrawn"
             bad = [word for word, yes in (("behind", m["behind"]), ("a draft", m["draft"]), ("conflicting", m["conflict"]),
                                           ("not green", not m["green"]), ("not handed over", not m["handed"])) if yes]
             if bad:
@@ -201,7 +213,9 @@ class Rig(Loop):
         live = sim.open()
         new = [n for n in range(1, PRS + 1) if n not in sim.prs]
         works = {"handover": new, "fix": [n for n in live if sim.state[n] == "working"], "main_moves": [0], "tick": [0], "commit": live,
-                 "approve": [n for n in live if sim.approved_on.get(n) != sim.prs[n]["head"]],
+                 "approve": [n for n in live if not sim.counts(n) and not sim.prs[n]["draft"]],
+                 "approve_draft": [n for n in live if sim.prs[n]["draft"]],
+                 "request_changes": [n for n in live if sim.counts(n)],
                  "conflict": [n for n in live if not sim.prs[n]["conflicts"]],
                  "red": [n for n in live if n not in sim.red], "green": [n for n in live if n in sim.red],
                  "pause": [n for n in live if sim.state[n] != "blocked"], "resume": [n for n in live if sim.state[n] == "blocked"]}
@@ -210,6 +224,8 @@ class Rig(Loop):
         n = rng.choice(works[kind])
         if kind in ("handover", "fix"):  # a pull request opens (behind or not, slow checks or not), or its lead hands over again
             return ("handover", n, rng.random() < 0.6, rng.random() < 0.3) if kind == "handover" else ("handover", n, False, False)
+        if kind in ("approve", "approve_draft"):  # by a review or by an `lgtm`
+            return kind, n, rng.random() < 0.5
         return (kind,) if n == 0 else (kind, n)
 
     def play(self, events, rng=None):
@@ -224,7 +240,7 @@ class Rig(Loop):
 
     def rounds(self):
         """The cooperating human and leads: each round, every task sent back and not paused is fixed and handed over again,
-        every head of a task handed over and not paused that carries no approval is approved, then the lander runs."""
+        every task handed over and not paused that is ready and carries no approval that counts is approved, then the lander runs."""
         sim = self.sim
         for _ in range(4 * len(sim.prs) + 4):
             live = [n for n in sim.open() if sim.state[n] != "blocked"]
@@ -236,13 +252,15 @@ class Rig(Loop):
                     self.seed("tasks", sim.apply(("handover", n, False, False), self.clock + 1))
                     moved = True
             for n in live:
-                if sim.state[n] == "handed-over" and not sim.reached(n, sim.prs[n]["head"]):
-                    sim.apply(("approve", n), self.clock + 1)
+                if sim.state[n] == "handed-over" and not sim.counts(n) and not sim.prs[n]["draft"]:
+                    sim.apply(("approve", n, False), self.clock + 1)
                     moved = True
             if failure := self.lander():
                 return failure
-            if not (moved or sim.merges or sim.sent or sim.updates):
-                return "progress", f"a round changed nothing while {', '.join(f'#{n}' for n in live)} stayed open and not paused"
+            # a handed-over draft waits for what the rounds do not play (green checks, a fix): the human does not approve a draft
+            waiting = [n for n in live if not (sim.state[n] == "handed-over" and sim.prs[n]["draft"])]
+            if not (moved or sim.merges or sim.sent or sim.updates or sim.flipped):
+                return ("progress", f"a round changed nothing while {', '.join(f'#{n}' for n in waiting)} stayed open and not paused") if waiting else None
         return "progress", "the rounds did not end"
 
 
@@ -317,13 +335,12 @@ class PropertyTests(unittest.TestCase):
     def test_a_pull_request_that_is_not_the_front_is_sent_back_all_the_same(self):
         self.bites("front-only", in_line=lambda stops, front: stops)
 
-    def test_an_approval_is_carried_across_a_commit_of_the_lead(self):
-        real = factory.approved_heads
+    def test_an_approval_given_on_a_draft_counts(self):
+        self.bites("approved", was_draft=lambda events, pr, when: False)
 
-        def carried(p, pr):
-            parents = p["repo"].git("rev-list", "--parents", "-n", "1", pr["headRefOid"])[1].split()
-            return real(p, pr) + parents[1:2]
-        self.bites("approved-head", approved_heads=carried)
+    def test_a_request_for_changes_does_not_withdraw(self):
+        real = factory.verdicts
+        self.bites("approved", verdicts=lambda *a: {login: [v for v in kept if v[1] == "APPROVED"] for login, kept in real(*a).items()})
 
     def test_a_red_pull_request_merges(self):
         self.bites("tip-and-green", checks_gate=lambda p, n: None)

@@ -6119,13 +6119,8 @@ def cmd_schedule(args):
 MERGEABLE_TRIES = 5
 MERGEABLE_WAIT = 3
 PR_FIELDS = "number,url,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,author"
-ACTIVITY = "repos/{owner}/{repo}/activity"
 FORK = ("fork", "its head is in another repository")
 REFUSED = "GitHub does not allow the merge yet: "
-STALE_REVIEW = "its head changed after the approval; a fresh approval is needed"
-STALE_LGTM = "its head changed after the lgtm; a fresh lgtm is needed"
-SAME_DIFF_COMMITS = 20
-COMMIT_FILES = 300  # GitHub lists at most this many files of one commit
 
 
 def open_prs(p):
@@ -6392,7 +6387,7 @@ def merge_one(p, pr, merged, dry, permission=None):
     """Merge `pr` (with `dry`, only check it; `merged`: something would have merged before it). None, or the
     (kind, reason) of the first blocker. The invariant: a pull request is merged only when its head holds the
     current tip of the default branch and its checks are green on that head. With `permission` (a dict of the
-    permission of each login seen), GitHub's own records must hold a valid approval of it."""
+    permission of each login seen), GitHub's own records must hold an approval of it that counts."""
     repo, n, base = p["repo"], str(pr["number"]), pr["baseRefName"]
     if pr["isCrossRepository"]:
         return FORK
@@ -6464,26 +6459,15 @@ def open_stack(repo, n):
         raise NotEvaluated(f"{STACKS}?pull_request={n}: {e!r}")
 
 
-def base_changed(p, m, approved_at):
-    """The stop when the base of `m` was changed after its approval, else None."""
-    try:
-        events = paged(p, f"repos/{{owner}}/{{repo}}/issues/{m['number']}/timeline")
-    except NotEvaluated as e:
-        return "pending", str(e)
-    if any(e.get("event") == "base_ref_changed" and e.get("created_at", "") > (approved_at or "") for e in events):
-        return "stale", "its base changed after its approval"
-
-
 def member_stop(p, m, below, perm, checks=True):
     """(stop, approved_at) of member `m` of a stack, above `below` (None for the bottom): the gate of `merge_one`, with the
-    base chain, and for an upper member the base-change check. `perm` as `approval` takes it; `checks` False leaves the checks out."""
+    base chain. `perm` as `approval` takes it; `checks` False leaves the checks out."""
     repo = p["repo"]
     if m["isCrossRepository"]:
         return FORK, None
     if reason := handover_reason(p, m):
         return ("handover", reason), None
     stop, approved_at = approval(p, m, perm) if perm is not None else (None, None)
-    stop = stop or below and base_changed(p, m, approved_at)
     if not stop and m["baseRefName"] != (below["headRefName"] if below else repo.default):
         stop = "stack", f"its base {m['baseRefName']} is not {below['headRefName'] if below else repo.default}"
     if not stop and checks:
@@ -6721,7 +6705,7 @@ def cmd_merge(args):
         named = pr["number"] in args.prs
         stop = ("skipped", f"its base {pr['baseRefName']} was skipped") if pr["baseRefName"] in skipped and not named \
             else merge_one(p, pr, merged, args.dry_run, permission)
-        if stop and (stop[0] == "skipped" or stop[0] in ("unapproved", "stale", "head-time") and not named):
+        if stop and (stop[0] == "skipped" or stop[0] == "unapproved" and not named):
             skipped.add(pr["headRefName"])
             print(f"#{pr['number']} skipped: {stop[1]}")
             continue
@@ -6792,152 +6776,59 @@ def fetched(p, pr):
     return done[pr.get("number")]
 
 
-def approved_heads(p, pr):
-    """The heads of `pr` an approval may sit on: its head, and, while a head is a merge of the default branch that
-    git would have made itself, the first parent of it. Any other commit on top makes an approval stale. If git
-    cannot answer, just the head."""
-    repo, heads = p["repo"], [pr["headRefOid"]]
-    if not fetched(p, pr):
-        return heads
-    while True:
-        parents = repo.git("rev-list", "--parents", "-n", "1", heads[-1])[1].split()
-        if len(parents) != 3 or repo.git("merge-base", "--is-ancestor", parents[2], f"{repo.remote}/{repo.default}")[0] != 0:
-            return heads
-        rc, merged, _ = repo.git("merge-tree", "--write-tree", parents[1], parents[2])
-        if rc != 0 or merged.split("\n")[0].strip() != repo.git("rev-parse", f"{heads[-1]}^{{tree}}")[1].strip():
-            return heads
-        heads.append(parents[1])
+def verdicts(p, pr, permission):
+    """{login: [(time, state)]} of the verdicts on `pr`, oldest first: each review that is not a bare comment and each comment
+    of exactly `lgtm` (state `APPROVED`). An approving verdict is kept only when its login may approve it; a withdrawing
+    one (`CHANGES_REQUESTED`, `DISMISSED`) whoever wrote it."""
+    found = [(r.get("submitted_at") or "", r, r.get("state"), False) for r in paged(p, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/reviews")
+             if r.get("state") not in ("COMMENTED", "PENDING")]
+    found += [(c.get("created_at") or "", c, "APPROVED", p["lgtm_from_author"]) for c in paged(p, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/comments")
+              if isinstance(c.get("body"), str) and c["body"].strip().lower() == "lgtm"]
+    by_login = {}
+    for when, x, state, author in sorted(found, key=lambda v: v[0]):
+        login = (x.get("user") or {}).get("login")
+        if login and (state != "APPROVED" or approver(p, pr, x, permission, author=author)):
+            by_login.setdefault(login, []).append((when, state))
+    return by_login
 
 
-def approving_review(p, pr, permission, heads):
-    """The review that approves `pr`, or None: a login's newest verdict (a review that only comments is
-    none) is APPROVED. One on a head in `heads` is preferred, then the newest."""
-    verdict = {}
-    for r in sorted(paged(p, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/reviews"),
-                    key=lambda r: r.get("submitted_at") or ""):
-        login = (r.get("user") or {}).get("login")
-        if login and r.get("state") not in ("COMMENTED", "PENDING"):
-            verdict[login] = r
-    approvals = [r for r in verdict.values() if r.get("state") == "APPROVED" and approver(p, pr, r, permission)]
-    return max(approvals, key=lambda r: (r.get("commit_id") in heads, r.get("submitted_at") or ""), default=None)
+def draft_events(p, pr):
+    """The `ready_for_review` and `convert_to_draft` events of `pr`, oldest first; NotEvaluated when GitHub cannot list them."""
+    return sorted((e for e in paged(p, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/events")
+                   if e.get("event") in ("ready_for_review", "convert_to_draft")), key=lambda e: e.get("created_at") or "")
 
 
-def newest_approval(p, pr, permission):
-    """The newest comment on `pr` that says exactly `lgtm` and comes from a login that may approve it, or None.
-    The pull request's author is one only while the setting `lgtm_from_author` is on."""
-    approvals = [c for c in paged(p, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/comments")
-                 if isinstance(c.get("body"), str) and c["body"].strip().lower() == "lgtm"
-                 and approver(p, pr, c, permission, author=p["lgtm_from_author"])]
-    return max(approvals, key=lambda c: c.get("created_at") or "", default=None)
-
-
-def commit_change(p, sha):
-    """(change, parent, why) of commit `sha`: its change as the files with their patches, hunk header lines cut down to
-    `@@` since their numbers and headings depend on the base, and its one parent; why is None when both can be had."""
-    name = f"commit {str(sha)[:7]}"
-    c = None
-    if isinstance(sha, str) and sha:
-        try:
-            c = p["gh"](dict, "api", f"repos/{{owner}}/{{repo}}/commits/{sha}")
-        except NotEvaluated:
-            pass
-    if not (isinstance(c, dict) and c.get("sha") == sha and isinstance(c.get("parents"), list)
-            and all(isinstance(x, dict) for x in c["parents"])
-            and isinstance(c.get("files"), list) and all(isinstance(x, dict) for x in c["files"])):
-        return None, None, f"{name} could not be read"
-    if len(c["parents"]) != 1:
-        return None, None, f"{name} has no single parent"
-    files = c["files"]
-    if len(files) >= COMMIT_FILES or not all(isinstance(f.get("patch"), str) for f in files):
-        return None, None, f"{name} has a change GitHub does not show in full"
-    change = [(f.get("filename"), f.get("status"), f.get("previous_filename"),
-               "\n".join("@@" if line.startswith("@@ ") else line for line in f["patch"].split("\n"))) for f in files]
-    return change, c["parents"][0].get("sha"), None
-
-
-def same_diff(p, pr, commit_id):
-    """(same, why): whether the commits of `pr` at `commit_id` and at its head are the same changes, one by one from the
-    newest, so an approval of the first holds for the second (GitHub rebased it), and the base the approved commits sat
-    on is on the default branch (else a commit was dropped). Anything unreadable is (False, why)."""
-    head = pr["headRefOid"]
-    try:
-        commits = paged(p, f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/commits")
-    except NotEvaluated:
-        return False, "GitHub could not list its commits"
-    n = len(commits)
-    if n == 0:
-        return False, "GitHub lists no commits for it"
-    if n > SAME_DIFF_COMMITS:
-        return False, f"it has {n} commits, more than {SAME_DIFF_COMMITS} are not compared"
-    if commits[-1].get("sha") != head:
-        return False, "its head moved while it was read"
-    now, then = head, commit_id
-    for k in range(1, n + 1):
-        change, parent, why = commit_change(p, now)
-        old, old_parent, old_why = commit_change(p, then)
-        if why or old_why:
-            return False, why or old_why
-        if change != old:
-            return False, f"commit {k} of {n} is not the same change ({then[:7]} then, {now[:7]} now)"
-        now, then = parent, old_parent
-    repo = p["repo"]
-    if not fetched(p, pr) or repo.git("merge-base", "--is-ancestor", str(then), f"{repo.remote}/{repo.default}")[0] != 0:
-        return False, (f"the commits approved at {commit_id[:7]} sat on {str(then)[:7]}, which is not on {repo.default}: "
-                       "a commit may have been dropped")
-    return True, None
-
-
-def stale_approval(p, pr, approval, heads):
-    """(kind, reason) when the head of `pr` cannot be shown to be unchanged since `approval`, or None: the
-    approval must be newer than the oldest of the newest pushes that left the branch on a head in `heads`, or the
-    head the newest push before the approval left (what the human saw) must carry the same changes (same_diff)."""
-    activity = p["gh"](list, "api", "-X", "GET", ACTIVITY, "-f", f"ref=refs/heads/{pr['headRefName']}", "-F", "per_page=30")
-    pushes = list(itertools.takewhile(lambda a: a.get("after") in heads, activity))
-    approved = epoch(approval.get("created_at"))
-    changed = epoch(pushes[-1].get("timestamp")) if pushes else None
-    if not activity or activity[0].get("after") != pr["headRefOid"] or approved is None or changed is None:
-        return "head-time", "cannot tell when its head last changed"
-    if approved <= changed:
-        now = f"the head is now {pr['headRefOid'][:7]}"
-        seen = None
-        for a in activity:
-            when = epoch(a.get("timestamp"))
-            if when is None:
-                return "stale", f"{STALE_LGTM} (a push in GitHub's log has no readable time; {now})"
-            if when < approved:
-                seen = a
-                break
-        if seen is None:
-            return "stale", f"{STALE_LGTM} (GitHub's log has no push older than the lgtm; {now})"
-        same, why = same_diff(p, pr, seen.get("after"))
-        if not same:
-            return "stale", f"{STALE_LGTM} (the lgtm was given on {str(seen.get('after'))[:7]}, {now}: {why})"
-    return None
+def was_draft(events, pr, when):
+    """Whether `pr` was a draft at the ISO time `when`, by its `draft_events`: the newest at or before `when` decides; with
+    none, the oldest decides the other way round (a first `ready_for_review` means it started as a draft); with no
+    event at all, its draft flag now."""
+    before = [e for e in events if (e.get("created_at") or "") <= when]
+    if before:
+        return before[-1]["event"] == "convert_to_draft"
+    return events[0]["event"] == "ready_for_review" if events else pr["isDraft"]
 
 
 def approval(p, pr, permission):
-    """(stop, approved_at): the (kind, reason) when GitHub's records hold no valid approval of the head of `pr`, else None;
-    with no stop, when the approval was given (its ISO time, or None when GitHub gave none)."""
+    """(stop, approved_at): the (kind, reason) when GitHub's records hold no approval of `pr` that counts, else None; with no
+    stop, when the newest standing approval was given (its ISO time, or None when GitHub gave none). An approval counts
+    once, whatever the head: each login's newest verdict decides for it, an approving review or an `lgtm` given while the
+    pull request was a draft does not count, and only a newer `CHANGES_REQUESTED` or `DISMISSED` review withdraws it."""
     try:
-        heads = approved_heads(p, pr)
-        review = approving_review(p, pr, permission, heads)
-        if review and review.get("commit_id") in heads:
-            return None, review.get("submitted_at")
-        lgtm = newest_approval(p, pr, permission)
-        stop = lgtm and stale_approval(p, pr, lgtm, heads)
-        if lgtm and not stop:
-            return None, lgtm.get("created_at")
-        same, why = same_diff(p, pr, review.get("commit_id")) if review else (False, None)
-        if same:
-            return None, review.get("submitted_at")
+        by_login = verdicts(p, pr, permission)
+        events = draft_events(p, pr) if any(state == "APPROVED" for v in by_login.values() for _, state in v) else []
     except NotEvaluated as e:
         return ("pending", f"could not read its approval on GitHub: {e}"), None
-    if lgtm:
-        return stop, None
-    if review:
-        return ("stale", f"{STALE_REVIEW} (approved at {str(review.get('commit_id'))[:7]}, "
-                         f"the head is now {pr['headRefOid'][:7]}: {why})"), None
-    return ("unapproved", "not approved on GitHub: no review approves it and no lgtm"), None
+    drafted, standing = False, []
+    for verdict in by_login.values():
+        kept = [(when, state) for when, state in verdict if state != "APPROVED" or not was_draft(events, pr, when)]
+        drafted = drafted or len(kept) < len(verdict)
+        if kept and kept[-1][1] == "APPROVED":
+            standing.append(kept[-1][0])
+    if standing:
+        return None, max(standing) or None
+    if drafted:
+        return ("unapproved", "not approved on GitHub: it was approved only while it was a draft, which does not count; approve it now that it is ready"), None
+    return ("unapproved", "not approved on GitHub: no approving review and no lgtm stands"), None
 
 
 # ---- pull request comments --------------------------------------------------
@@ -8590,7 +8481,6 @@ POLL = 20
 # kind of a stop -> (patience in seconds before it is reported, whether it keeps the loop polling meanwhile, who is told)
 # `refused`: GitHub refused a merge and nothing it shows says why. `settle` keeps the first one of a head in `waiting` (nothing
 # told: the next pass calls merge again), a second at the same head is told once, no tech lead.
-APPROVAL_STOPS = ("stale", "unapproved")  # lander stops that wait for the human's approval: the inbox shows them, nobody is told
 STOP_POLICY = {"pending": (1800, True, "dispatcher"), "handover": (600, False, "dispatcher"), "conflict": (0, False, "lead"),
                "not-ours": (0, False, "dispatcher"), "refused": (1, False, "dispatcher"), "no-ci": (180, True, "dispatcher")}
 NOT_OURS_HOURS = 24
@@ -8687,7 +8577,7 @@ def file_lock(path):
 
 def approved_at(pr):
     """The newest time an approving review or an `lgtm` comment was left on `pr`, or None. Only a prefilter: the
-    gate of `factory merge --approved` decides. The draft flag is not a gate, so a draft counts; only a comment of an
+    gate of `factory merge --approved` decides. When it was given is not looked at here, the gate decides; only a comment of an
     owner, member or collaborator counts as an `lgtm`."""
     times = [r.get("submittedAt") for r in pr.get("latestReviews") or [] if r.get("state") == "APPROVED"]
     times += [c.get("createdAt") for c in pr.get("comments") or [] if str(c.get("body")).strip().lower() == "lgtm"
@@ -8742,7 +8632,7 @@ def in_line(stops, front):
 
 def approve_items(repo, snap):
     """The approve items of `snap`, oldest first: open pull requests, not draft, whose task is handed over and that carry no
-    approval at all (`new`, since the hand-over) or whose current head has a stop in APPROVAL_STOPS (`stale`, since the stop)."""
+    approval at all (`new`, since the hand-over) or whose current head has an `unapproved` stop (`unapproved`, since the stop: an approval GitHub shows does not count)."""
     declared, stopped, items = read_tasks(repo.root), read_lander(repo)["stopped"], []
     for pr in snap:
         slug = task_slug(repo, pr)
@@ -8751,8 +8641,8 @@ def approve_items(repo, snap):
             continue
         if not approved_at(pr):
             why = {"why": "new", "since": task["ts"]}
-        elif stop.get("kind") in APPROVAL_STOPS and stop.get("head") == pr["headRefOid"]:
-            why = {"why": "stale", "text": stop["text"], "since": stop["ts"]}
+        elif stop.get("kind") == "unapproved" and stop.get("head") == pr["headRefOid"]:
+            why = {"why": "unapproved", "text": stop["text"], "since": stop["ts"]}
         else:
             continue
         items.append({"slug": slug, "number": pr["number"], "url": pr["url"], **why})
@@ -9323,6 +9213,7 @@ def build_run(repo, settings, args, spec, handover, learned):
             time.sleep(WATCH_INTERVAL)
             reason = short_wake()
     declare(repo, slug, "tech-lead", "working")
+    to_draft(repo, branch)
     old_head, before, started, findings = git("rev-parse", "HEAD"), spec_hash(spec), time.monotonic(), pending_findings(repo, slug)
     learned["delivered"] = [f["id"] for f in findings]
     rc, out, _ = run_in_worktree(repo, worktree, build_argv(repo, slug, spec, handover, args.note, settings, findings),
@@ -9386,7 +9277,7 @@ def report_stop(repo, fallback, pr, kind, line):
         if kind != "conflict":
             end_priority(repo, slug, "sent-back")
         to = send_back(repo, fallback, pr, slug, evidence(repo, n, kind, line))
-    elif kind in APPROVAL_STOPS:
+    elif kind == "unapproved":  # waits for the human's approval: the inbox shows it, nobody is told
         to = "inbox"
     else:
         to = forward(repo, fallback, slug, "LANDER", f"#{n} stopped {kind}: {line}", lead=False)

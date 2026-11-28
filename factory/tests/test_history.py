@@ -149,9 +149,9 @@ class ApproveTests(Loop):
     def approvals(self, **kw):
         return json.loads(self.go("status", "--json", "--cached", **kw)[1])["approvals"]
 
-    def lander_stop(self, head, kind="stale"):
+    def lander_stop(self, head, kind="unapproved"):
         factory.write_lander(SimpleNamespace(root=ROOT), {**factory.read_lander(SimpleNamespace(root=ROOT)),
-                             "stopped": {"1": {"head": head, "kind": kind, "text": "its head changed after the approval", "ts": iso(NOW - 600)}}})
+                             "stopped": {"1": {"head": head, "kind": kind, "text": "not approved on GitHub: it was approved only while it was a draft, which does not count; approve it now that it is ready", "ts": iso(NOW - 600)}}})
 
     def test_a_handed_over_ready_unapproved_pull_request_is_a_new_item_since_the_hand_over(self):
         self.assertEqual(self.approvals(), {"as_of": None, "items": []})
@@ -171,12 +171,12 @@ class ApproveTests(Loop):
         self.assertEqual(len(self.approvals()["items"]), 1)
         self.assertEqual(self.approvals(state="working")["items"], [])
 
-    def test_a_stop_at_the_current_head_is_a_stale_item_with_its_text(self):
+    def test_an_unapproved_stop_at_the_current_head_is_an_item_with_its_text(self):
         self.sim.add(1, behind=False)
         self.lander_stop("h1")
         self.go("watch")
-        self.assertEqual(self.approvals()["items"], [{"slug": "t1", "number": 1, "url": "https://x/pull/1", "why": "stale",
-                                                      "text": "its head changed after the approval", "since": iso(NOW - 600)}])
+        self.assertEqual(self.approvals()["items"], [{"slug": "t1", "number": 1, "url": "https://x/pull/1", "why": "unapproved",
+                                                      "text": "not approved on GitHub: it was approved only while it was a draft, which does not count; approve it now that it is ready", "since": iso(NOW - 600)}])
 
     def test_a_stop_at_an_older_head_is_no_item_while_the_pull_request_is_open(self):
         self.sim.add(1, behind=False)
@@ -203,11 +203,9 @@ class ReportStopTests(Harness):
             factory.report_stop(repo, "disp", pr, kind, line)
         return told, notified, [r["told"] for r in self.records("queue")]
 
-    def test_a_stale_or_unapproved_stop_goes_to_the_inbox_and_nobody_is_told(self):
-        for kind in ("stale", "unapproved"):
-            with self.subTest(kind):
-                told, notified, queue = self.stop(kind, "needs a fresh approval")
-                self.assertEqual((told, notified, queue[-1]), ([], [], "inbox"))
+    def test_an_unapproved_stop_goes_to_the_inbox_and_nobody_is_told(self):
+        told, notified, queue = self.stop("unapproved", "not approved on GitHub: no approving review and no lgtm stands")
+        self.assertEqual((told, notified, queue[-1]), ([], [], "inbox"))
         self.assertEqual({r["reason"] for r in self.records() if r.get("decision") == "escalated"}, {"reported by the lander to the inbox"})
 
     def test_another_stop_is_still_a_lander_line_to_the_dispatcher(self):

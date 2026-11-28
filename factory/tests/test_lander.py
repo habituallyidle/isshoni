@@ -14,7 +14,7 @@ from unittest import mock
 import test_health
 from test_factory import ROOT, WT, FakeRun, factory, invoke, repo_answers, task_entry
 from test_health import NOW, iso, register
-from test_merge import RECORDED, SESSION, World, pr, review
+from test_merge import RECORDED, SESSION, World, event, pr, review
 
 GREEN = [{"name": "test", "bucket": "pass"}]
 PENDING = [{"name": "test", "bucket": "pending"}]
@@ -167,6 +167,10 @@ class Sim:
                 if self.reviews_fail:
                     return 1, "[]", "unexpected end of JSON input"
                 return 0, json.dumps([[review(sha=self.prs[n]["head"], n=n)]]), ""
+            if re.search(r"issues/\d+/comments$", a[-1]):
+                return 0, "[[]]", ""
+            if m := re.search(r"issues/(\d+)/events$", a[-1]):  # the approval of `add` was given while the pull request was ready
+                return 0, json.dumps([[event("convert_to_draft", NOW - 30)] if self.prs[int(m[1])]["draft"] else []]), ""
             if "/stacks" in a[-1]:
                 return 0, "[]", ""
             if a[-1].endswith("/permission"):
