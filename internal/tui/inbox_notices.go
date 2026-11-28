@@ -24,8 +24,8 @@ func (m *model) approveMessage(p paint, r inboxCard, w int) block {
 	th, a := m.th, r.app
 	dot := p.t(" · ", th.Faint)
 	when, text := "handed over "+ago(m.now().Sub(a.Since))+" ago", a.Text
-	if a.Why == "stale" {
-		when = "approval stale " + ago(m.now().Sub(a.Since)) + " ago"
+	if a.Why == "unapproved" {
+		when = "not approved, stopped " + ago(m.now().Sub(a.Since)) + " ago"
 	} else {
 		text = "New: handed over, checks green."
 	}

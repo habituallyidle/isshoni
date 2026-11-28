@@ -164,8 +164,7 @@ type FactoryApprovals struct {
 	Items []FactoryApproval
 }
 
-// FactoryApproval is one such pull request: Why is "new" (nobody approved it) or "stale" (its head changed
-// after the approval; Text says what the lander reported), Since when it has waited.
+// FactoryApproval is one such pull request: Why is "new" (nobody approved it) or "unapproved" (an approval GitHub shows does not count; Text says what the lander reported), Since when it has waited.
 type FactoryApproval struct {
 	Slug   string
 	Number int
