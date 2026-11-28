@@ -9582,8 +9582,8 @@ def update_branch(repo, task):
 def lander_pass(repo, fallback, p, snap, line, updated):
     """One full pass over `line`: (whether a pull request merged, the stops {n: (pr, kind, line)}, the numbers in flight).
     At most one pull request is brought up to date, and none while another waits for its checks; `updated` keeps the
-    tip of the default branch each one was updated against. A handed-over pull request in no queue is only checked,
-    read-only, for a conflict."""
+    tip of the default branch each one was updated against. A handed-over pull request in no queue, or one stopped
+    `unapproved`, is only checked, read-only, for a conflict."""
     stops, behind, logs, state = {}, [], {}, read_lander(repo)
     if gone := state["unblocked"].keys() - {str(pr["number"]) for pr in snap}:
         write_lander(repo, {**state, "unblocked": {n: r for n, r in state["unblocked"].items() if n not in gone}})
