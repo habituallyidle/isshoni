@@ -21,13 +21,13 @@ func TestInboxApproveAskDropsTheNumberWholeAtTheGap(t *testing.T) {
 }
 
 func TestInboxApproveRowsShowTheirSlugAndAge(t *testing.T) {
-	only := noticeModel(115, 40)
+	only := noticeModel(100, 40)
 	for _, r := range only.fac.repos {
 		if r.st != nil {
 			r.st.Decisions = nil
 		}
 	}
-	for name, m := range map[string]*model{"beside decisions": noticeModel(115, 40), "approvals only": only} {
+	for name, m := range map[string]*model{"beside decisions": noticeModel(100, 40), "approvals only": only} {
 		out := plain(m)
 		for slug, age := range map[string]string{"demo-import": "2h", "demo-export": "25m"} {
 			found := false

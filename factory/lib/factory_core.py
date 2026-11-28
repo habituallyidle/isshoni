@@ -9607,7 +9607,7 @@ def lander_pass(repo, fallback, p, snap, line, updated):
             stops[pr["number"]] = (pr, *after_red(repo, pr, stop, logs))
     queued, declared = {pr["number"] for pr, _ in line}, read_tasks(repo.root)
     for pr in snap:
-        if pr["number"] not in queued and pr["baseRefName"] == repo.default \
+        if (pr["number"] not in queued or stops.get(pr["number"], (0, ""))[1] == "unapproved") and pr["baseRefName"] == repo.default \
                 and declared.get(task_slug(repo, pr), {}).get("state") == "handed-over" and fetched(p, pr) \
                 and (files := conflicting_files(repo, pr)):
             stops[pr["number"]] = (pr, "conflict", f"conflicts with {repo.default} in {', '.join(files)}")

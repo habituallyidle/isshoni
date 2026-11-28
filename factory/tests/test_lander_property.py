@@ -257,10 +257,8 @@ class Rig(Loop):
                     moved = True
             if failure := self.lander():
                 return failure
-            # a handed-over draft waits for what the rounds do not play (green checks, a fix): the human does not approve a draft
-            waiting = [n for n in live if not (sim.state[n] == "handed-over" and sim.prs[n]["draft"])]
             if not (moved or sim.merges or sim.sent or sim.updates or sim.flipped):
-                return ("progress", f"a round changed nothing while {', '.join(f'#{n}' for n in waiting)} stayed open and not paused") if waiting else None
+                return "progress", f"a round changed nothing while {', '.join(f'#{n}' for n in live)} stayed open and not paused"
         return "progress", "the rounds did not end"
 
 
@@ -321,6 +319,10 @@ class PropertyTests(unittest.TestCase):
         failure = hunt(SEED, RUNS)
         if failure:
             raise failure
+
+    def test_a_handed_over_draft_approved_while_a_draft_is_sent_back_or_waits_for_the_human(self):  # seed 20261121, run 52
+        replay([("handover", 1, False, False), ("conflict", 1), ("pause", 1), ("handover", 3, False, True), ("approve_draft", 1, False),
+                ("red", 3), ("resume", 1)])
 
     def bites(self, name, **patch):
         with mock.patch.multiple(factory, **patch):
