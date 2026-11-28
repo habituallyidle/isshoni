@@ -3,7 +3,7 @@
 REPO          TASK            ASK    AGE │ demo-task · ⑂ split · asked 20m ago                      
 alpha       ? needs-an-answer Shou…  45m │ alpha                                                    
           > ⑂ demo-task       The …  20m │                                                          
-            ◆ demo-import     unap…   2h │ The importer's retry is separable: it needs the queue    
+            ◆ demo-import     void    2h │ The importer's retry is separable: it needs the queue    
             ◆ demo-export     new    25m │ change first.                                            
 delta-do…   … wide-ask        Whic…  30m │ its parent demo-task was closed: start it or not is      
             ? slow-import     The …  20m │ yours                                                    

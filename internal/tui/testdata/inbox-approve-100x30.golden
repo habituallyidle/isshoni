@@ -3,7 +3,7 @@
 REPO          TASK            ASK    AGE │ demo-import · approve · not approved, stopped 2h ago     
 alpha       ? needs-an-answer Shou…  45m │ alpha                                                    
             ⑂ demo-task       The …  20m │                                                          
-          > ◆ demo-import     unap…   2h │ not approved on GitHub: no approving review              
+          > ◆ demo-import     void    2h │ not approved on GitHub: no approving review              
             ◆ demo-export     new    25m │                                                          
 delta-do…   … wide-ask        Whic…  30m │ https://github.com/example/demo/pull/9                   
             ? slow-import     The …  20m │                                                          

@@ -576,7 +576,7 @@ func TestInboxApprovalsAreRowsOfTheirRepositorysGroup(t *testing.T) {
 			t.Fatalf("%q out of order:\n%s", s, out)
 		}
 	}
-	for _, want := range []string{"new #12", "unapproved #9"} {
+	for _, want := range []string{"new #12", "void #9"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the list lacks %q:\n%s", want, out)
 		}

@@ -3,7 +3,7 @@
 REPO           TASK            ASK                   AGE │ needs-an-answer · question · asked 45m ago                                       
 alpha      > ? needs-an-answer Should the export k…  45m │ alpha · blocked 45m00s · PR example.com/design/doc · base main                   
              ⑂ demo-task       The importer's retr…  20m │                                                                                  
-             ◆ demo-import     unapproved #9          2h │ Should the export keep the legacy column order, or switch to the new one now?    
+             ◆ demo-import     void #9                2h │ Should the export keep the legacy column order, or switch to the new one now?    
              ◆ demo-export     new #12               25m │ Switching breaks two downstream readers.                                         
 delta-docs   … wide-ask        Which environment's…  30m │                                                                                  
              ? slow-import     The import ran 3h o…  20m │ 1  Keep the legacy order  (recommended)                                          
