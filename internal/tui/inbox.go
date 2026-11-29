@@ -398,12 +398,14 @@ func (m *model) list(p paint, cs []inboxCard, lw int) block {
 		ask, askFg := c.d.Ask, muted
 		switch {
 		case c.app != nil:
-			icon, iconFg, ask, askFg = "◆", th.Orange, fmt.Sprintf("%s #%d", c.app.Why, c.app.Number), th.Orange
-			if c.app.Why == "stale" {
-				askFg = th.Yellow
+			label := c.app.Why
+			icon, iconFg, askFg = "◆", th.Orange, th.Orange
+			if label == "unapproved" {
+				label, askFg = "void", th.Yellow
 			}
+			ask = fmt.Sprintf("%s #%d", label, c.app.Number)
 			if askW-1 < width(ask) { // put keeps the last column as the gap; the number goes before the slug is cut
-				ask = c.app.Why
+				ask = label
 			}
 		case c.d.With != "":
 			icon, iconFg, text, muted, askFg = "…", th.Faint, th.Faint, th.Faint, th.Faint

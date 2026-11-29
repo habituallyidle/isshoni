@@ -23,7 +23,7 @@ NO_CI = ("no check is reported on it and main requires no status check, so the f
          "merge it by hand, or add a required check to main")
 CHECKS_TO_COME = "no checks reported on its head, and main requires a status check: nothing has started them on this head"
 COMMENTS = "repos/{owner}/{repo}/issues/%d/comments"
-ACTIVITY = "repos/{owner}/{repo}/activity"
+EVENTS = "repos/{owner}/{repo}/issues/%d/events"
 REVIEWS = "repos/{owner}/{repo}/pulls/%d/reviews"
 AUTHOR = {"login": "andrei", "is_bot": False}
 
@@ -59,6 +59,11 @@ def per(value, n):
 def comment(body="lgtm", at=NOW - 60, login="andrei", n=1, type="User"):
     return {"body": body, "created_at": iso(at), "html_url": f"https://x/pull/{n}#c{at}",
             "user": {"login": login, "type": type}}
+
+
+def event(name, at):
+    """A draft-flag event of the issue: `ready_for_review` or `convert_to_draft`."""
+    return {"event": name, "created_at": iso(at)}
 
 
 def review(state="APPROVED", at=NOW - 60, login="dev", sha=SHA, n=1, type="User"):
@@ -381,36 +386,45 @@ class DryRunTests(World):
 
 
 def approval_gh(pages, permissions, asked=None):
+    """A `p["gh"]`: `pages` {reviews|comments|events: the pages of that list}, permissions {login: permission}."""
     def gh(kind, *args):
         if asked is not None:
             asked.append(args)
         if "--slurp" in args:
-            return pages
+            return pages[args[-1].rsplit("/", 1)[1]]
         return {"permission": permissions[args[1].split("/")[4]]}
     return gh
 
 
+PERMISSIONS = {"andrei": "admin", "dev": "write", "other": "write", "octocat": "read"}
+DRAFT = "approved only while it was a draft"
+
+
 class ApprovalTests(unittest.TestCase):
-    def approval(self, *comments, permissions=None, asked=None):
-        p = {"gh": approval_gh([list(comments)], permissions or {"andrei": "admin"}, asked), "lgtm_from_author": True}
-        return factory.newest_approval(p, pr(1), {})
+    def approval(self, *comments, reviews=(), events=(), draft=False, asked=None, pages=None, permissions=None):
+        pages = pages or {"comments": [list(comments)], "reviews": [list(reviews)], "events": [list(events)]}
+        p = {"gh": approval_gh(pages, permissions or PERMISSIONS, asked), "lgtm_from_author": True}
+        return factory.approval(p, pr(1, draft=draft), {})
 
     def test_body_variants(self):
         cases = {"lgtm": True, " LGTM\n": True, "Lgtm": True, "lgtm!": False, "lgtm, thanks": False,
                  "not lgtm": False, "": False}
         for body, approved in cases.items():
             with self.subTest(body=body):
-                self.assertEqual(bool(self.approval(comment(body))), approved)
+                self.assertEqual(self.approval(comment(body))[0] is None, approved)
 
     def test_a_commenter_without_write_access_is_ignored(self):
-        self.assertIsNone(self.approval(comment(login="octocat"), permissions={"octocat": "read"}))
-        self.assertIsNone(self.approval(comment(login="octocat"), permissions={"octocat": "none"}))
-        self.assertTrue(self.approval(comment(login="dev"), permissions={"dev": "write"}))
+        self.assertEqual(self.approval(comment(login="octocat"))[0][0], "unapproved")
+        self.assertEqual(self.approval(comment(login="octocat"), permissions={"octocat": "none"})[0][0], "unapproved")
+        self.assertIsNone(self.approval(comment(login="dev"))[0])
 
     def test_the_newest_approval_wins_over_pages_and_order(self):
-        p = {"gh": approval_gh([[comment(at=NOW - 10)], [comment(at=NOW - 500), comment("hello", at=NOW)]],
-                               {"andrei": "admin"}), "lgtm_from_author": True}
-        self.assertEqual(factory.newest_approval(p, pr(1), {})["created_at"], iso(NOW - 10))
+        pages = {"comments": [[comment(at=NOW - 10)], [comment(at=NOW - 500), comment("hello", at=NOW)]],
+                 "reviews": [[]], "events": [[]]}
+        self.assertEqual(self.approval(pages=pages), (None, iso(NOW - 10)))
+
+    def test_the_time_is_that_of_the_newest_standing_approval_of_any_login(self):
+        self.assertEqual(self.approval(comment(login="dev", at=NOW - 30), reviews=[review(login="other", at=NOW - 90)])[1], iso(NOW - 30))
 
     def test_permission_is_asked_once_per_login(self):
         asked = []
@@ -423,264 +437,85 @@ class ApprovalTests(unittest.TestCase):
         self.approval(comment("looks good"), asked=asked)
         self.assertEqual(sum("collaborators" in a[1] for a in asked), 0)
 
-    def test_an_unexpected_shape_is_not_evaluated(self):
-        p = {"gh": lambda kind, *args: [{"body": "lgtm"}]}
-        with self.assertRaises(factory.NotEvaluated):
-            factory.newest_approval(p, pr(1), {})
+    def test_an_unexpected_shape_is_a_pending_stop(self):
+        p = {"gh": lambda kind, *args: [{"body": "lgtm"}], "lgtm_from_author": True}
+        stop, at = factory.approval(p, pr(1), {})
+        self.assertEqual((stop[0], at), ("pending", None))
 
-    def stale(self, approved, activity):
-        p = {"gh": lambda kind, *args: activity}
-        return factory.stale_approval(p, pr(1), comment(at=approved), [SHA])
+    def test_an_lgtm_then_a_request_for_changes_by_the_same_login_is_unapproved_and_a_newer_lgtm_approves_again(self):
+        given = comment(login="dev", at=NOW - 300)
+        withdrawn = review("CHANGES_REQUESTED", login="dev", at=NOW - 200)
+        stop, _ = self.approval(given, reviews=[withdrawn])
+        self.assertEqual(stop[0], "unapproved")
+        self.assertNotIn(DRAFT, stop[1])
+        self.assertEqual(self.approval(given, comment(login="dev", at=NOW - 100), reviews=[withdrawn]), (None, iso(NOW - 100)))
 
-    def test_the_approval_against_the_activity_timestamp(self):
-        change = {"after": SHA, "timestamp": iso(NOW - 100)}
-        self.assertIsNone(self.stale(NOW - 99, [change]))
-        self.assertEqual(self.stale(NOW - 100, [change])[0], "stale")
-        self.assertEqual(self.stale(NOW - 101, [change])[0], "stale")
+    def test_a_request_for_changes_of_another_login_does_not_withdraw(self):
+        approved = comment(login="dev", at=NOW - 300)
+        self.assertEqual(self.approval(approved, reviews=[review("CHANGES_REQUESTED", login="other", at=NOW - 200)])[0], None)
 
-    def test_the_activity_must_name_the_head(self):
-        self.assertEqual(self.stale(NOW, [])[0], "head-time")
-        self.assertEqual(self.stale(NOW, [{"after": "other", "timestamp": iso(NOW - 100)}])[0], "head-time")
-        self.assertEqual(self.stale(NOW, [{"after": SHA}])[0], "head-time")
+    def test_a_dismissal_withdraws_an_approving_review(self):
+        self.assertEqual(self.approval(reviews=[review(at=NOW - 300), review("DISMISSED", at=NOW - 200)])[0][0], "unapproved")
 
-
-COMMITS = "repos/{owner}/{repo}/pulls/%d/commits"
-COMMIT = "repos/{owner}/{repo}/commits/"
-
-
-def patch(i, tag):
-    """The patch of change `i`: its hunk header (numbers and heading) depends on the base, here on `tag`."""
-    return f"@@ -{i + len(tag)},2 +{i + len(tag)},3 @@ def {tag}():\n context {i}\n+added {i}\n"
-
-
-def file(text, name="a.py"):
-    return {"filename": name, "status": "modified", "previous_filename": None, "patch": text}
-
-
-def commit_of(sha, parents, *files):
-    return {"sha": sha, "parents": [{"sha": x} for x in parents], "files": list(files)}
-
-
-def stack(tag, n, base, patches=None):
-    """(shas, records) of `n` commits on `base`, oldest first: commit i changes the same lines whatever the tag."""
-    shas = [f"{tag}{i}000000" for i in range(1, n + 1)]
-    records, parent = {}, base
-    for i, sha in enumerate(shas, 1):
-        records[sha] = commit_of(sha, [parent], file((patches or {}).get(i, patch(i, tag))))
-        parent = sha
-    return shas, records
-
-
-def served(listed, records, n=1):
-    """The `gh` answers for the commits of pull request `n` (those listed, oldest first) and for each commit in `records`."""
-    answers = {("gh", "api", "--paginate", "--slurp", COMMITS % n): raw([[{"sha": s} for s in listed]])}
-    answers.update({("gh", "api", COMMIT + sha): raw(rec) for sha, rec in records.items()})
-    return answers
-
-
-def commits_gh(listed, records, asked=None, raises=None):
-    """A `p["gh"]` that serves what `served` does; GitHub's error body for a commit it does not know."""
-    def gh(kind, *args):
-        if asked is not None:
-            asked.append(args)
-        if raises:
-            raise raises
-        if "--slurp" in args:
-            return [[{"sha": s} for s in listed]]
-        if "-X" in args:
-            return []
-        sha = args[1].removeprefix(COMMIT)
-        return records.get(sha) or {"message": f"No commit found for SHA: {sha}", "status": "422"}
-    return gh
-
-
-class SameDiffTests(unittest.TestCase):
-    """`same_diff` and the lgtm rescue of `stale_approval`, against made-up commits."""
-
-    def setUp(self):
-        self.on_main, self.fetch_rc = {"base-o"}, 0
-        fetch = mock.patch.object(factory, "act_git", lambda *a: (self.fetch_rc, "", ""))
-        fetch.start()
-        self.addCleanup(fetch.stop)
-
-    def repo(self):
-        """A repository whose default branch holds the shas in `on_main` (the base of the approved commits, by default)."""
-        def git(*a):
-            return (0 if a[:2] == ("merge-base", "--is-ancestor") and a[2] in self.on_main else 1), "", ""
-        return SimpleNamespace(root="/r", remote="origin", default="main", git=git)
-
-    def same(self, listed, records, commit_id, head=None, **kw):
-        self.asked = []
-        p = {"gh": commits_gh(listed, records, self.asked, **kw), "repo": self.repo()}
-        return factory.same_diff(p, pr(1, sha=head or (listed[-1] if listed else "none")), commit_id)
-
-    def one_each(self, **patches):
-        old, old_records = stack("o", 1, "base-o", patches.get("old"))
-        new, new_records = stack("n", 1, "base-n", patches.get("new"))
-        return new, {**old_records, **new_records}, old[0]
-
-    def test_one_commit_on_a_new_base_is_the_same_change_in_three_calls(self):
-        # the #157 shape: the approved commit's parent is on the default branch (#158's was not, see below)
-        listed, records, old = self.one_each()
-        self.assertEqual(self.same(listed, records, old), (True, None))
-        self.assertEqual(len(self.asked), 3)
-
-    def test_two_commits_are_compared_one_by_one(self):
-        old, old_records = stack("o", 2, "base-o")
-        new, new_records = stack("n", 2, "base-n")
-        self.assertEqual(self.same(new, {**old_records, **new_records}, old[-1]), (True, None))
-        self.assertEqual(len(self.asked), 5)
-
-    def test_a_third_commit_on_top_is_not_the_same(self):
-        old, old_records = stack("o", 2, "base-o")
-        new, new_records = stack("n", 3, "base-n")
-        same, why = self.same(new, {**old_records, **new_records}, old[-1])
-        self.assertFalse(same)
-        self.assertEqual(why, f"commit 1 of 3 is not the same change ({old[-1][:7]} then, {new[-1][:7]} now)")
-
-    def test_a_changed_patch_is_not_the_same_and_names_the_commit(self):
-        old, old_records = stack("o", 2, "base-o")
-        new, new_records = stack("n", 2, "base-n", {2: "@@ -1 +1 @@\n+other\n"})
-        same, why = self.same(new, {**old_records, **new_records}, old[-1])
-        self.assertEqual((same, why), (False, f"commit 1 of 2 is not the same change ({old[-1][:7]} then, {new[-1][:7]} now)"))
-        new, new_records = stack("n", 2, "base-n", {1: "@@ -1 +1 @@\n+other\n"})
-        same, why = self.same(new, {**old_records, **new_records}, old[-1])
-        self.assertEqual((same, why), (False, f"commit 2 of 2 is not the same change ({old[0][:7]} then, {new[0][:7]} now)"))
-
-    def test_a_reordered_pair_is_not_the_same(self):
-        old, old_records = stack("o", 2, "base-o")
-        new, new_records = stack("n", 2, "base-n", {1: patch(2, "n"), 2: patch(1, "n")})
-        self.assertFalse(self.same(new, {**old_records, **new_records}, old[-1])[0])
-
-    def test_a_merge_commit_among_the_walked_ones_is_not_the_same(self):
-        listed, records, old = self.one_each()
-        records[listed[0]] = commit_of(listed[0], ["base-n", "other"], file(patch(1, "n")))
-        self.assertEqual(self.same(listed, records, old), (False, f"commit {listed[0][:7]} has no single parent"))
-
-    def test_hunk_headers_are_not_part_of_the_change(self):
-        a, b = "@@ -10,2 +10,3 @@ def a():\n ctx\n+new\n", "@@ -40,2 +41,3 @@ def b():\n ctx\n+new\n"
-        listed, records, old = self.one_each(old={1: a}, new={1: b})
-        self.assertEqual(self.same(listed, records, old), (True, None))
-
-    def test_a_commits_call_that_cannot_answer_is_not_the_same(self):
-        listed, records, old = self.one_each()
-        for label, kw in (("no json", {"raises": factory.NoJson("gh api failed")}),
-                          ("not evaluated", {"raises": factory.NotEvaluated("shape")})):
+    def test_an_approving_review_or_lgtm_given_while_a_draft_is_an_unapproved_stop_that_says_so(self):
+        drafted = [event("convert_to_draft", NOW - 600)]
+        for label, kw in {"review": dict(reviews=[review(at=NOW - 300)]), "lgtm": dict(comments=[comment(at=NOW - 300)])}.items():
             with self.subTest(label):
-                self.assertEqual(self.same(listed, records, old, **kw), (False, "GitHub could not list its commits"))
-        p = {"gh": lambda kind, *args: {"message": "Not Found", "status": "404"}}
-        self.assertEqual(factory.same_diff(p, pr(1), old), (False, "GitHub could not list its commits"))
+                stop, at = self.approval(*kw.get("comments", ()), reviews=kw.get("reviews", ()), events=drafted)
+                self.assertEqual((stop[0], at), ("unapproved", None))
+                self.assertIn(DRAFT, stop[1])
 
-    def test_what_is_unreadable_or_not_shown_in_full_is_not_the_same(self):
-        listed, records, old = self.one_each()
-        head = listed[0]
-        cases = {
-            "a file without a patch": ({**records, head: commit_of(head, ["b"], {"filename": "a.png", "status": "added"})}, old),
-            "a commit id of None": (records, None),
-            "a commit with no parent": ({**records, head: commit_of(head, [], file(patch(1, "n")))}, old),
-            "an answer for another sha": ({**records, old: dict(records[old], sha="else")}, old),
-            "a commit GitHub does not know": ({k: v for k, v in records.items() if k != old}, old),
-        }
-        for label, (recs, commit_id) in cases.items():
+    def test_an_approval_given_while_ready_survives_a_later_draft_and_ready_again(self):
+        events = [event("convert_to_draft", NOW - 200), event("ready_for_review", NOW - 100)]
+        self.assertEqual(self.approval(reviews=[review(at=NOW - 300)], events=events), (None, iso(NOW - 300)))
+        self.assertEqual(self.approval(comment(at=NOW - 300), events=events), (None, iso(NOW - 300)))
+
+    def test_a_draft_time_approval_of_a_login_does_not_replace_its_ready_time_one(self):
+        events = [event("convert_to_draft", NOW - 200)]
+        got = self.approval(reviews=[review(at=NOW - 300), review(at=NOW - 100)], events=events)
+        self.assertEqual(got, (None, iso(NOW - 300)))
+
+    def test_a_draft_time_approval_does_not_withdraw_nor_hide_a_request_for_changes(self):
+        events = [event("convert_to_draft", NOW - 400)]
+        stop, _ = self.approval(reviews=[review("CHANGES_REQUESTED", at=NOW - 300), review(at=NOW - 100)], events=events)
+        self.assertEqual(stop[0], "unapproved")
+
+    def test_the_draft_state_at_a_time(self):
+        at = iso(NOW - 100)
+        ready, to_draft = event("ready_for_review", NOW - 500), event("convert_to_draft", NOW - 500)
+        later = event("convert_to_draft", NOW - 50)
+        cases = {"no event, flag draft": ([], True, True), "no event, flag ready": ([], False, False),
+                 "the first event is ready_for_review: it started as a draft": ([event("ready_for_review", NOW - 50)], False, True),
+                 "the first event is convert_to_draft: it started ready": ([later], True, False),
+                 "the newest event at or before the time decides: ready": ([to_draft, event("ready_for_review", NOW - 100)], True, False),
+                 "the newest event at or before the time decides: draft": ([ready, event("convert_to_draft", NOW - 100)], False, True),
+                 "an event after the time is not read": ([ready, later], True, False)}
+        for label, (events, flag, draft) in cases.items():
             with self.subTest(label):
-                self.assertFalse(self.same(listed, recs, commit_id)[0])
+                self.assertEqual(factory.was_draft(events, pr(1, draft=flag), at), draft)
 
-    def test_a_head_that_moved_while_it_was_read_is_named(self):
-        listed, records, old = self.one_each()
-        self.assertEqual(self.same(listed, records, old, head="moved00"), (False, "its head moved while it was read"))
-
-    def test_299_files_are_compared_and_300_are_not(self):
-        for count, same in ((299, True), (300, False)):
-            with self.subTest(count):
-                files = [file(patch(i, "n"), f"f{i}") for i in range(count)]
-                listed, records, old = self.one_each()
-                records[listed[0]] = commit_of(listed[0], ["base-n"], *files)
-                records[old] = commit_of(old, ["base-o"], *files)
-                self.assertEqual(self.same(listed, records, old)[0], same)
-
-    def test_a_dropped_oldest_commit_is_not_the_same(self):
-        old, old_records = stack("o", 2, "base-o")
-        new, new_records = stack("n", 1, "base-n", {1: patch(2, "n")})
-        self.on_main = {"base-n"}
-        self.assertEqual(self.same(new, {**old_records, **new_records}, old[-1]), (False,
-            f"the commits approved at {old[-1][:7]} sat on {old[0][:7]}, which is not on main: a commit may have been dropped"))
-
-    def test_the_158_shape_where_the_approved_base_is_on_no_branch_is_not_the_same(self):
-        listed, records, old = self.one_each()
-        self.on_main = set()
-        self.assertEqual(self.same(listed, records, old), (False,
-            f"the commits approved at {old[:7]} sat on base-o, which is not on main: a commit may have been dropped"))
-
-    def test_a_failed_fetch_is_not_the_same(self):
-        listed, records, old = self.one_each()
-        self.fetch_rc = 1
-        self.assertFalse(self.same(listed, records, old)[0])
-
-    def test_no_commits_and_too_many_are_not_compared(self):
-        listed, records, old = self.one_each()
-        self.assertFalse(self.same([], records, old)[0])
-        for n, same in ((20, True), (21, False)):
-            with self.subTest(n):
-                old, old_records = stack("o", n, "base-o")
-                new, new_records = stack("n", n, "base-n")
-                self.assertEqual(self.same(new, {**old_records, **new_records}, old[-1])[0], same)
-                if not same:
-                    self.assertEqual(len(self.asked), 1)
-
-    def lgtm(self, approved, activity, listed, records, head):
-        p = {"gh": lambda kind, *args: activity if "-X" in args else commits_gh(listed, records)(kind, *args),
-             "repo": self.repo()}
-        return factory.stale_approval(p, pr(1, sha=head), comment(at=approved), [head])
-
-    def pushes(self, listed, records, old):
-        """The observed log: pushed to `old` (the lgtm sees it), then to another head, then to the head."""
-        mid, mid_records = stack("m", 1, "base-m")
-        return [{"after": listed[0], "timestamp": iso(NOW - 600)}, {"after": mid[0], "timestamp": iso(NOW - 900)},
-                {"after": old, "timestamp": iso(NOW - 3600)}], {**records, **mid_records}
-
-    def test_an_lgtm_given_before_two_rebasing_pushes_still_holds(self):
-        listed, records, old = self.one_each()
-        activity, records = self.pushes(listed, records, old)
-        self.assertIsNone(self.lgtm(NOW - 1800, activity, listed, records, listed[0]))
-
-    def test_an_lgtm_given_before_a_push_that_changed_a_patch_is_stale_and_says_what_was_found(self):
-        listed, records, old = self.one_each(new={1: "@@ -1 +1 @@\n+other\n"})
-        activity, records = self.pushes(listed, records, old)
-        kind, why = self.lgtm(NOW - 1800, activity, listed, records, listed[0])
-        self.assertEqual(kind, "stale")
-        self.assertEqual(why, f"{factory.STALE_LGTM} (the lgtm was given on {old[:7]}, the head is now {listed[0][:7]}: "
-                              f"commit 1 of 1 is not the same change ({old[:7]} then, {listed[0][:7]} now))")
-
-    def test_an_lgtm_with_no_earlier_push_is_stale_and_a_same_second_push_is_not_earlier(self):
-        listed, records, old = self.one_each()
-        for approved in (NOW - 7200, NOW - 3600):
-            with self.subTest(approved):
-                activity = [{"after": listed[0], "timestamp": iso(NOW - 3600)}]
-                kind, why = self.lgtm(approved, activity, listed, records, listed[0])
-                self.assertEqual(kind, "stale")
-                self.assertIn(f"(GitHub's log has no push older than the lgtm; the head is now {listed[0][:7]})", why)
-
-    def test_a_push_with_an_unreadable_time_before_the_one_the_lgtm_saw_is_stale(self):
-        listed, records, old = self.one_each()
-        x, x_records = stack("x", 1, "base-x", {1: "@@ -1 +1 @@\n+other\n"})
-        activity = [{"after": listed[0], "timestamp": iso(NOW - 600)}, {"after": x[0], "timestamp": "garbled"},
-                    {"after": old, "timestamp": iso(NOW - 3600)}]
-        kind, why = self.lgtm(NOW - 1800, activity, listed, {**records, **x_records}, listed[0])
-        self.assertEqual(kind, "stale")
-        self.assertIn("(a push in GitHub's log has no readable time;", why)
+    def test_events_that_cannot_be_read_are_a_pending_stop_and_are_read_only_for_an_approval(self):
+        def gh(kind, *args):
+            if args[-1].endswith("/events"):
+                raise factory.NotEvaluated("boom")
+            return approval_gh({"comments": [[comment()]], "reviews": [[]]}, PERMISSIONS)(kind, *args)
+        stop, at = factory.approval({"gh": gh, "lgtm_from_author": True}, pr(1), {})
+        self.assertEqual((stop[0], at), ("pending", None))
+        self.assertIn("boom", stop[1])
+        stop, _ = factory.approval({"gh": lambda kind, *args: [[]] if "--slurp" in args else {}, "lgtm_from_author": True}, pr(1), {})
+        self.assertEqual(stop[0], "unapproved")
 
 
 class ApprovedTests(World):
     """`factory merge --approved`: GitHub's own records must hold a valid approval, read at that moment."""
 
-    def approved(self, prs, comments=None, *argv, activity=None, reviews=None, **kw):
+    def approved(self, prs, comments=None, *argv, events=None, reviews=None, **kw):
         answers, sessions, slugs = self.world(prs, **kw)
         for p in prs:
             n = p["number"]
             answers[("gh", "api", "--paginate", "--slurp", REVIEWS % n)] = raw([(reviews or {}).get(n, [])])
             answers[("gh", "api", "--paginate", "--slurp", COMMENTS % n)] = raw([(comments or {}).get(n, [])])
-            answers[("gh", "api", "-X", "GET", ACTIVITY, "-f", f"ref=refs/heads/worktree-t{n}")] = raw(
-                (activity or {}).get(n, [{"after": SHA, "timestamp": iso(NOW - 3600)}]))
+            answers[("gh", "api", "--paginate", "--slurp", EVENTS % n)] = raw([(events or {}).get(n, [])])
         for login, permission in {"andrei": "admin", "dev": "write", "reader": "read"}.items():
             answers[("gh", "api", f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission")] = raw(
                 {"permission": permission})
@@ -757,7 +592,6 @@ class ApprovedTests(World):
         self.assertEqual(code, 0)
         self.assertIn("#1 merged https://x/pull/1\n", out)
         self.assertEqual(self.merges(), ["1"])
-        self.assertFalse(any(COMMENTS % 1 in c or ACTIVITY in c for c in self.fake.calls))
         self.assertEqual(self.claude_runs(), [])
 
     def test_an_lgtm_newer_than_the_push_merges(self):
@@ -782,24 +616,23 @@ class ApprovedTests(World):
                 self.assertEqual(self.gh_mutations(), [])
                 self.assertFalse(any("factory[bot]" in part for c in self.fake.calls for part in c))
 
-    def test_a_review_on_an_older_commit_is_stale(self):
-        code, out, _ = self.approved([pr(1)], reviews={1: [review(sha="old")]})
-        self.assertEqual(code, 1)
-        self.assertIn("#1 stopped: its head changed after the approval; a fresh approval is needed", out)
-        self.assertEqual(self.gh_mutations(), [])
+    def test_an_approval_stands_across_a_new_commit_whatever_the_head_it_was_given_on(self):
+        old = {1: [comment(at=NOW - 7200)]}
+        for label, kw in {"a review on an older commit": dict(reviews={1: [review(sha="old")]}),
+                          "an lgtm older than the push": dict(comments=old)}.items():
+            with self.subTest(label):
+                self.setUp()
+                code, out, _ = self.approved([pr(1)], kw.get("comments"), reviews=kw.get("reviews"))
+                self.assertEqual((code, self.merges()), (0, ["1"]))
 
-    def test_an_lgtm_older_than_the_push_is_stale(self):
-        code, out, _ = self.approved([pr(1)], {1: [comment(at=NOW - 7200)]})
-        self.assertEqual(code, 1)
-        self.assertIn("#1 stopped: its head changed after the lgtm; a fresh lgtm is needed", out)
-        self.assertEqual(self.gh_mutations(), [])
-
-    def test_an_lgtm_rescues_a_review_on_an_older_commit_and_a_review_on_the_head_needs_none(self):
-        code, out, _ = self.approved([pr(1)], {1: [comment()]}, reviews={1: [review(sha="old")]})
-        self.assertEqual((code, self.merges()), (0, ["1"]))
-        self.setUp()
-        self.approved([pr(1)], {1: [comment()]}, reviews={1: [review()]})
-        self.assertFalse(any(ACTIVITY in c for c in self.fake.calls))
+    def test_an_approval_given_only_while_a_draft_is_not_one_and_the_line_says_so(self):
+        for label, kw in {"review": dict(reviews={1: [review()]}), "lgtm": dict(comments={1: [comment()]})}.items():
+            with self.subTest(label):
+                self.setUp()
+                code, out, _ = self.approved([pr(1, draft=True)], kw.get("comments"), reviews=kw.get("reviews"))
+                self.assertEqual(code, 1)
+                self.assertIn(f"#1 stopped: not approved on GitHub: it was {DRAFT}", out)
+                self.assertEqual(self.gh_mutations(), [])
 
     def test_a_later_verdict_withdraws_an_approval_and_a_comment_does_not(self):
         cases = {"changes requested": ([review(at=NOW - 120), review("CHANGES_REQUESTED")], False),
@@ -835,7 +668,7 @@ class ApprovedTests(World):
     def test_a_fork_is_a_stop_before_any_approval_is_read(self):
         code, out, _ = self.approved([pr(1, fork=True)], {1: [comment()]})
         self.assertIn("#1 stopped: its head is in another repository", out)
-        self.assertFalse(any(ACTIVITY in c for c in self.fake.calls))
+        self.assertFalse(any(COMMENTS % 1 in c or REVIEWS % 1 in c for c in self.fake.calls))
 
     def test_the_permission_of_a_login_is_asked_once_across_pull_requests(self):
         self.approved([pr(1), pr(2)], {1: [comment()], 2: [comment(n=2)]})
@@ -907,7 +740,7 @@ class ApprovedTests(World):
         self.assertEqual(self.merges(), ["1"])
 
     def test_an_approved_draft_that_is_handed_over_up_to_date_and_green_is_marked_ready_and_merged(self):
-        code, out, _ = self.approved([pr(1, draft=True)], {1: [comment()]})
+        code, out, _ = self.approved([pr(1, draft=True)], {1: [comment()]}, events={1: [event("convert_to_draft", NOW - 30)]})
         self.assertEqual(code, 0)
         self.assertIn("#1 merged", out)
         self.assertEqual([c[:2] for c in self.gh_mutations()], [["pr", "ready"], ["pr", "merge"]])
@@ -922,10 +755,10 @@ class ApprovedTests(World):
         code, out, _ = self.approved(both, {1: [comment()]}, "1", extra=RECORDED, tasks=["t1"])
         self.assertEqual((code, self.merges()), (0, ["1"]))
 
-    def test_the_recorded_pull_request_still_merges_after_a_hand_push_and_a_fresh_approval(self):
+    def test_the_recorded_pull_request_still_merges_after_a_hand_push(self):
         new = "sha-2"
         code, _, _ = self.approved([pr(1, sha=new), namesake()], {1: [comment()]}, "1", extra=RECORDED, tasks=["t1"],
-                                   local=new, activity={1: [{"after": new, "timestamp": iso(NOW - 3600)}]})
+                                   local=new)
         self.assertEqual((code, self.merges()), (0, ["1"]))
         self.assertEqual(self.gh_mutations()[-1], ["pr", "merge", "1", "--merge", "--match-head-commit", new])
 
@@ -934,12 +767,6 @@ class ApprovedTests(World):
         self.assertEqual(code, 1)
         self.assertIn("#1 stopped: task t1 is in phase motion (declared working)", out)
         self.assertEqual(self.gh_mutations(), [])
-
-    def test_all_skips_a_stale_approval_and_goes_on(self):
-        code, out, _ = self.approved([pr(1), pr(2)], {1: [comment(at=NOW - 7200)], 2: [comment(n=2)]}, "--all")
-        self.assertEqual(code, 0)
-        self.assertIn("#1 skipped: its head changed after the lgtm", out)
-        self.assertEqual(self.merges(), ["2"])
 
     def test_a_named_number_that_is_not_approved_stops_the_run(self):
         code, out, _ = self.approved([pr(1), pr(2)], {2: [comment(n=2)]}, "1", "2")
@@ -1000,197 +827,10 @@ class ApprovedTests(World):
         self.assertEqual(code, 1)
         self.assertIn("#1 would stop: not approved on GitHub", out)
 
-    def test_the_heads_of_a_clean_merge_of_the_base_carry_the_approval(self):
-        heads = mock.patch.object(factory, "approved_heads", lambda p, pr: [SHA, "before"])
-        with heads:
-            code, out, _ = self.approved([pr(1)], reviews={1: [review(sha="before")]})
-        self.assertEqual((code, self.merges()), (0, ["1"]))
-        self.setUp()
-        with heads:
-            self.approved([pr(1)], {1: [comment(at=NOW - 1800)]}, reviews={1: [review(sha="other")]},
-                          activity={1: [{"after": SHA, "timestamp": iso(NOW - 60)},
-                                        {"after": "before", "timestamp": iso(NOW - 3600)},
-                                        {"after": "other", "timestamp": iso(NOW - 7200)}]})
-        self.assertEqual(self.merges(), ["1"])
-
-    def rebased(self, n_old=1, n_new=1, **patches):
-        """(head, old, extra): a pull request of `n_new` commits whose review sits on the head of `n_old` others."""
-        old, old_records = stack("o", n_old, "base-o")
-        new, new_records = stack("n", n_new, "base-n", patches.get("new"))
-        return new[-1], old[-1], served(new, {**old_records, **new_records})
-
-    def test_a_review_on_a_head_github_rebased_without_changing_its_diff_merges(self):
-        head, old, extra = self.rebased()
-        code, out, _ = self.approved([pr(1, sha=head)], reviews={1: [review(sha=old)]}, extra=extra, local=head)
-        self.assertEqual((code, self.merges()), (0, ["1"]))
-        self.assertEqual(self.queued(), [dict(self.merged_record(iso(NOW - 60)), head=head)])
-
-    def test_a_review_on_a_head_with_another_commit_on_top_is_stale_and_the_line_says_what_was_found(self):
-        head, old, extra = self.rebased(n_old=1, n_new=2)
-        code, out, _ = self.approved([pr(1, sha=head)], reviews={1: [review(sha=old)]}, extra=extra, local=head)
-        self.assertEqual((code, self.merges()), (1, []))
-        self.assertIn(f"#1 stopped: {factory.STALE_REVIEW} (approved at {old[:7]}, the head is now {head[:7]}: "
-                      f"commit 1 of 2 is not the same change ({old[:7]} then, {head[:7]} now))\n", out)
-
-    def test_an_lgtm_given_before_two_rebasing_pushes_merges(self):
-        head, old, extra = self.rebased()
-        mid, mid_records = stack("m", 1, "base-m")
-        activity = [{"after": head, "timestamp": iso(NOW - 600)}, {"after": mid[0], "timestamp": iso(NOW - 900)},
-                    {"after": old, "timestamp": iso(NOW - 3600)}]
-        code, out, _ = self.approved([pr(1, sha=head)], {1: [comment(at=NOW - 1800)]}, activity={1: activity},
-                                     extra={**extra, **served([head], mid_records)}, local=head)
-        self.assertEqual((code, self.merges()), (0, ["1"]))
-
-    def test_a_review_on_the_head_and_an_lgtm_newer_than_the_push_read_no_commit(self):
-        self.approved([pr(1)], reviews={1: [review()]})
-        self.setUp()
-        self.approved([pr(1)], {1: [comment()]})
-        self.assertFalse(any("commits" in part for c in self.fake.calls for part in c))
-
-    def test_a_valid_lgtm_is_checked_before_a_stale_review_reads_any_commit(self):
-        head, old, extra = self.rebased()
-        code, out, _ = self.approved([pr(1, sha=head)], {1: [comment()]}, reviews={1: [review(sha=old)]}, extra=extra,
-                                     activity={1: [{"after": head, "timestamp": iso(NOW - 3600)}]}, local=head)
-        self.assertEqual((code, self.merges()), (0, ["1"]))
-        self.assertFalse(any("commits" in part for c in self.fake.calls for part in c))
-
     def test_plain_merge_reads_no_approval(self):
         self.merge("1", prs=[pr(1)])
         self.assertFalse(any(c[:2] == ["gh", "api"] and factory.STACKS_VERSION not in c for c in self.fake.calls))
         self.assertEqual(self.merges(), ["1"])
-
-
-class StaleTests(unittest.TestCase):
-    def stale(self, approved, activity, heads=(SHA,)):
-        p = {"gh": lambda kind, *args: activity}
-        return factory.stale_approval(p, pr(1), comment(at=approved), list(heads))
-
-    def test_the_lgtm_is_newer_than_the_oldest_of_the_pushes_that_kept_an_approved_head(self):
-        run = [{"after": SHA, "timestamp": iso(NOW - 60)}, {"after": "before", "timestamp": iso(NOW - 3600)},
-               {"after": "elsewhere", "timestamp": iso(NOW - 7200)}]
-        self.assertIsNone(self.stale(NOW - 1800, run, (SHA, "before")))
-        self.assertEqual(self.stale(NOW - 3600, run, (SHA, "before"))[0], "stale")
-        self.assertEqual(self.stale(NOW - 1800, run)[0], "stale")
-        self.assertIsNone(self.stale(NOW - 7000, run, (SHA, "before", "elsewhere")))
-
-    def test_a_push_in_between_ends_the_run(self):
-        run = [{"after": SHA, "timestamp": iso(NOW - 60)}, {"after": "other", "timestamp": iso(NOW - 600)},
-               {"after": "before", "timestamp": iso(NOW - 3600)}]
-        self.assertEqual(self.stale(NOW - 300, run, (SHA, "before"))[0], "stale")
-        self.assertIsNone(self.stale(NOW - 30, run, (SHA, "before")))
-
-
-class HeadsTests(unittest.TestCase):
-    """`approved_heads` against real git: a bare remote, a clone, a branch, a base that moved."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
-        self.remote, self.work = root / "remote.git", root / "work"
-        patch = mock.patch.object(factory, "identity_exports", lambda: ({}, None))
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.git("init", "--bare", "-b", "main", str(self.remote), cwd=root)
-        self.git("clone", str(self.remote), str(self.work), cwd=root)
-        for key, value in (("user.name", "t"), ("user.email", "t@x"), ("commit.gpgsign", "false")):
-            self.git("config", key, value)
-        self.commit("a.txt", "a\n")
-        self.git("push", "origin", "HEAD:main")
-        self.git("checkout", "-b", "feature")
-        self.commit("f.txt", "f\n")
-        self.git("push", "origin", "feature")
-        self.git("checkout", "main")
-        self.commit("b.txt", "b\n")
-        self.git("push", "origin", "main")
-        self.git("checkout", "feature")
-        self.repo = SimpleNamespace(root=str(self.work), remote="origin", default="main",
-                                    git=lambda *a, path=None: factory.run(["git", *a], cwd=str(self.work)))
-
-    def git(self, *args, cwd=None):
-        done = subprocess.run(["git", *args], cwd=cwd or self.work, capture_output=True, text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout.strip()
-
-    def commit(self, name, text):
-        (self.work / name).write_text(text)
-        self.git("add", name)
-        self.git("commit", "-m", name)
-
-    def head(self):
-        return self.git("rev-parse", "HEAD")
-
-    def heads(self, base="main"):
-        return factory.approved_heads({"repo": self.repo}, {"headRefOid": self.head(), "baseRefName": base})
-
-    def test_a_head_that_is_no_merge_is_the_only_head(self):
-        self.assertEqual(self.heads(), [self.head()])
-
-    def test_a_clean_merge_of_the_base_steps_back_to_the_first_parent(self):
-        before = self.head()
-        self.git("merge", "--no-edit", "origin/main")
-        self.assertEqual(self.heads(), [self.head(), before])
-
-    def test_two_merges_of_the_base_in_a_row(self):
-        first = self.head()
-        self.git("merge", "--no-edit", "origin/main")
-        second = self.head()
-        self.git("checkout", "main")
-        self.commit("c.txt", "c\n")
-        self.git("push", "origin", "main")
-        self.git("checkout", "feature")
-        self.git("merge", "--no-edit", "main")
-        self.assertEqual(self.heads(), [self.head(), second, first])
-
-    def test_a_commit_on_top_of_the_merge_makes_the_approval_stale(self):
-        self.git("merge", "--no-edit", "origin/main")
-        self.commit("g.txt", "g\n")
-        self.assertEqual(self.heads(), [self.head()])
-
-    def test_a_merge_commit_whose_tree_differs_from_gits_own_is_not_stepped_back_through(self):
-        self.git("merge", "--no-edit", "--no-commit", "origin/main")
-        (self.work / "f.txt").write_text("changed in the merge\n")
-        self.git("add", "f.txt")
-        self.git("commit", "-m", "merge with a change")
-        self.assertEqual(self.heads(), [self.head()])
-
-    def test_a_second_parent_that_is_not_on_the_default_branch_is_not_stepped_back_through(self):
-        self.git("checkout", "-b", "other")
-        self.commit("o.txt", "o\n")
-        self.git("checkout", "feature")
-        self.commit("g.txt", "g\n")
-        self.git("merge", "--no-ff", "--no-edit", "other")
-        self.assertEqual(len(self.git("rev-list", "--parents", "-n", "1", "HEAD").split()), 3)
-        self.assertEqual(self.heads(), [self.head()])
-
-    def test_a_resolved_conflict_is_not_stepped_back_through(self):
-        self.git("checkout", "main")
-        self.commit("f.txt", "main's f\n")
-        self.git("push", "origin", "main")
-        self.git("checkout", "feature")
-        done = subprocess.run(["git", "merge", "main"], cwd=self.work, capture_output=True, text=True)
-        self.assertNotEqual(done.returncode, 0)
-        (self.work / "f.txt").write_text("resolved\n")
-        self.git("add", "f.txt")
-        self.git("commit", "-m", "resolve")
-        self.assertEqual(self.heads(), [self.head()])
-
-    def test_the_branch_of_the_base_pull_request_does_not_count_as_the_base(self):
-        self.git("checkout", "-b", "stack")
-        self.commit("s.txt", "s\n")
-        self.git("push", "origin", "stack")
-        self.git("checkout", "feature")
-        self.commit("f2.txt", "f2\n")
-        self.git("push", "origin", "feature")
-        self.git("checkout", "stack")
-        self.git("merge", "--no-ff", "--no-edit", "feature")
-        self.assertEqual(self.heads(base="feature"), [self.head()])
-
-    def test_a_failing_fetch_leaves_just_the_head(self):
-        self.git("merge", "--no-edit", "origin/main")
-        self.assertEqual(len(self.heads()), 2)
-        with mock.patch.object(factory, "act_git", lambda *a: (1, "", "no network")):
-            self.assertEqual(self.heads(), [self.head()])
 
 
 class PullMainTests(World):
@@ -1420,7 +1060,7 @@ class SyncDraftTests(World):
         reviews = lambda: [c for c in self.fake.calls if REVIEWS % 1 in c]
         code, out, _ = self.tick([{**pr(1, draft=True), **approved}])
         self.assertIn("#1 ready for review\n", out)
-        self.assertTrue(reviews())  # the draft flag is not a gate: a draft is queued too
+        self.assertTrue(reviews())  # a draft is queued too: the gate decides
         code, out, _ = self.tick([{**pr(1), **approved}], at=NOW + 120)
         self.assertTrue(reviews())
         self.assertEqual(self.claude_runs(), [])
@@ -1515,7 +1155,6 @@ class SharedCodeTests(unittest.TestCase):
 
 V = factory.STACKS_VERSION
 MERGE_ASYNC = "repos/{owner}/{repo}/pulls/3/merge-async"
-TIMELINE = "repos/{owner}/{repo}/issues/%d/timeline"
 PUT = ("gh", "api", "-H", V, "-i", "-X", "PUT", MERGE_ASYNC)
 POLL = ("gh", "api", "-H", V, f"{MERGE_ASYNC}/u-1")
 OK = (0, "", "")
@@ -1550,7 +1189,7 @@ def clone_answers(names=("worktree-t1", "worktree-t2", "worktree-t3")):
 class StackMergeTests(World):
     """The bottom of an open GitHub stack: one `merge-async` call on the top, or nothing; a rebase when GitHub refuses it as behind."""
 
-    def stacked(self, *argv, prs=None, reviews=None, timeline=None, extra=None, **kw):
+    def stacked(self, *argv, prs=None, reviews=None, extra=None, **kw):
         prs = prs or [pr(1), pr(2, base="worktree-t1", sha="sha-2"), pr(3, base="worktree-t2", sha="sha-3")]
         answers, sessions, slugs = self.world(prs, **{k: kw.pop(k) for k in list(kw) if k in (
             "checks", "mergeable", "state", "tasks", "local")})
@@ -1568,7 +1207,7 @@ class StackMergeTests(World):
             answers[("gh", "pr", "view", str(n), "--json", "headRefOid,state")] = raw({"headRefOid": p["headRefOid"], "state": "OPEN"})
             answers[("gh", "api", "--paginate", "--slurp", REVIEWS % n)] = raw([(reviews or {}).get(n, [review(n=n, sha=f"sha-{n}")])])
             answers[("gh", "api", "--paginate", "--slurp", COMMENTS % n)] = raw([[]])
-            answers[("gh", "api", "--paginate", "--slurp", TIMELINE % n)] = raw([(timeline or {}).get(n, [])])
+            answers[("gh", "api", "--paginate", "--slurp", EVENTS % n)] = raw([[]])
         answers.update(clone_answers())
         answers.update(extra or {})
         self.kinds = []
@@ -1589,7 +1228,7 @@ class StackMergeTests(World):
         self.assertEqual(self.gh_mutations(), [])
 
     def test_the_call_polls_until_merged_and_the_whole_stack_counts_as_merged(self):
-        code, out, _ = self.stacked("1", timeline={2: [{"event": "base_ref_changed", "created_at": iso(NOW - 600)}]})
+        code, out, _ = self.stacked("1")
         self.assertEqual(code, 0)
         put = next(c for c in self.fake.calls if c[:len(PUT)] == list(PUT))
         self.assertEqual(put[len(PUT):], ["-f", "sha=sha-3", "-f", "merge_method=merge", "-f", "merge_action=direct_merge"])
@@ -1720,17 +1359,6 @@ class StackMergeTests(World):
         self.assertIn("#1 stopped: stack member #2: not approved on GitHub", out)
         self.nothing_started()
 
-    def test_a_base_changed_after_the_approval_of_an_upper_member_stops_stale(self):
-        changed = {"event": "base_ref_changed", "created_at": iso(NOW - 30)}
-        code, out, _ = self.stacked("1", timeline={2: [{"event": "labeled", "created_at": iso(NOW)}, changed]})
-        self.assertEqual(self.kinds, [("stale", "stack member #2: its base changed after its approval")])
-        self.nothing_started()
-
-    def test_an_unreadable_timeline_stops_pending(self):
-        self.stacked("1", extra={("gh", "api", "--paginate", "--slurp", TIMELINE % 3): (1, "", "boom")})
-        self.assertEqual(self.kinds[0][0], "pending")
-        self.nothing_started()
-
     def rebased(self, **kw):
         """A pass of a stack that GitHub refuses as behind: one clone, `checkout`, `rebase`, `push`."""
         extra = {("git", "merge-base", "--is-ancestor", "origin/main"): (1, "", ""),
@@ -1782,7 +1410,8 @@ class StackMergeTests(World):
                 self.nothing_started()
 
     def test_a_draft_member_is_made_ready_before_the_call(self):
-        self.stacked("1", prs=[pr(1), pr(2, base="worktree-t1", sha="sha-2", draft=True), pr(3, base="worktree-t2", sha="sha-3")])
+        self.stacked("1", prs=[pr(1), pr(2, base="worktree-t1", sha="sha-2", draft=True), pr(3, base="worktree-t2", sha="sha-3")],
+                     extra={("gh", "api", "--paginate", "--slurp", EVENTS % 2): raw([[event("convert_to_draft", NOW - 30)]])})
         self.assertEqual(self.gh_mutations(), [["pr", "ready", "2"]])
         ready, put = (next(i for i, c in enumerate(self.fake.calls) if c[:len(p)] == list(p)) for p in (("gh", "pr", "ready"), PUT))
         self.assertLess(ready, put)

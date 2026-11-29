@@ -259,6 +259,11 @@ class OutcomeTests(BuildCase):
                           "cost_usd": 3.2})
         self.assertIsInstance(r["seconds"], int)
 
+    def test_a_build_run_puts_the_pull_request_back_to_draft_when_it_declares_working(self):
+        code, _, _, m = self.build()
+        self.assertEqual(code, 0)
+        self.assertTrue(m.ran("gh", "pr", "ready", "--undo"))
+
     def test_each_failed_check_makes_a_built_answer_stopped_and_names_itself(self):
         cases = {"the worktree is not clean": ({"dirty": True}, "OPEN"),
                  f"the worktree is not on worktree-{SLUG}": ({"branch": "elsewhere"}, "OPEN"),

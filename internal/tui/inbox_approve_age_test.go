@@ -5,19 +5,19 @@ import (
 	"testing"
 )
 
-// At 107 columns the ASK column is 8 wide, one short of "stale #9" once the gap column is kept: the number goes, not the word's end.
+// At 104 columns the ASK column is 7 wide, one short of "void #9" once the gap column is kept: the number goes, not the word's end.
 func TestInboxApproveAskDropsTheNumberWholeAtTheGap(t *testing.T) {
-	for _, l := range strings.Split(plain(noticeModel(107, 40)), "\n") {
+	for _, l := range strings.Split(plain(noticeModel(104, 40)), "\n") {
 		if !strings.Contains(l, "◆ demo-import") {
 			continue
 		}
 		list := strings.SplitN(l, "│", 2)[0]
-		if !strings.Contains(list, " stale ") || strings.Contains(list, "…") || strings.Contains(list, "#9") {
-			t.Fatalf("the stale row's ASK should read plain stale: %q", list)
+		if !strings.Contains(list, " void ") || strings.Contains(list, "…") || strings.Contains(list, "#9") {
+			t.Fatalf("the unapproved row's ASK should read plain void: %q", list)
 		}
 		return
 	}
-	t.Fatal("no stale approve row")
+	t.Fatal("no unapproved approve row")
 }
 
 func TestInboxApproveRowsShowTheirSlugAndAge(t *testing.T) {

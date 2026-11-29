@@ -14,7 +14,7 @@ from unittest import mock
 import test_health
 from test_factory import ROOT, WT, FakeRun, factory, invoke, repo_answers, task_entry
 from test_health import NOW, iso, register
-from test_merge import RECORDED, SESSION, World, pr, review
+from test_merge import RECORDED, SESSION, World, event, pr, review
 
 GREEN = [{"name": "test", "bucket": "pass"}]
 PENDING = [{"name": "test", "bucket": "pending"}]
@@ -46,8 +46,8 @@ class Sim:
         self.bodies, self.changed, self.defines, self.shared = {}, {}, {}, {}  # pull request bodies; files a branch changes; test -> files; head sha -> "independent" | "contains" | None
 
     def add(self, n, behind=True, base="main", approved=True, draft=False, checks=None, after=None, conflicts=(),
-            update_conflict=(), local=None, diverged=False, mergeable=("MERGEABLE",), lag=False, stays_behind=False, ahead=False):
-        self.prs[n] = {"head": f"h{n}", "base": base, "behind": behind, "approved": approved, "draft": draft,
+            update_conflict=(), local=None, diverged=False, mergeable=("MERGEABLE",), lag=False, stays_behind=False, ahead=False, drafted=False):
+        self.prs[n] = {"head": f"h{n}", "base": base, "behind": behind, "approved": approved, "draft": draft, "drafted": drafted,
                        "local": local, "diverged": diverged, "lag": lag, "stale": 0, "shown": None, "stays_behind": stays_behind, "ahead": ahead, "mergeable": list(mergeable),
                        "checks": [GREEN] if checks is None else checks, "after": [GREEN] if after is None else after,
                        "conflicts": list(conflicts), "update_conflict": list(update_conflict)}
@@ -167,6 +167,13 @@ class Sim:
                 if self.reviews_fail:
                     return 1, "[]", "unexpected end of JSON input"
                 return 0, json.dumps([[review(sha=self.prs[n]["head"], n=n)]]), ""
+            if re.search(r"issues/\d+/comments$", a[-1]):
+                return 0, "[[]]", ""
+            if m := re.search(r"issues/(\d+)/events$", a[-1]):  # the approval of `add` was given while the pull request was ready
+                p = self.prs[int(m[1])]
+                flips = [event("convert_to_draft", NOW - 120), event("ready_for_review", NOW - 10)] if p["drafted"] else \
+                    [event("convert_to_draft", NOW - 30)] if p["draft"] else []
+                return 0, json.dumps([flips]), ""
             if "/stacks" in a[-1]:
                 return 0, "[]", ""
             if a[-1].endswith("/permission"):
@@ -321,6 +328,12 @@ class MergeInOrderTests(Loop):
         self.sim.lines.clear()
         self.go("lander")
         self.assertEqual(self.sim.lines, [])
+
+    def test_a_handed_over_pull_request_whose_only_approval_was_given_on_a_draft_is_sent_back_when_it_conflicts(self):
+        self.sim.add(1, drafted=True, conflicts=["a.txt"])  # approved at a time the events say draft, ready since
+        code, out, _ = self.go("lander")
+        self.assertIn("#1 stopped conflict: conflicts with main in a.txt (told lead)\n", out)
+        self.assertEqual(self.sim.events("undo"), [("undo", 1)])
 
     def namesake_of_t1(self, **kw):
         """Pull request #2 shares the head branch of t1, whose recorded pull request is #1 (the sim lists #1 as it is)."""
