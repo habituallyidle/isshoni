@@ -856,8 +856,8 @@ class LandTests(unittest.TestCase):
 
     def test_a_frame_link_is_raw_githubusercontent_for_https_and_ssh_remotes(self):
         for url in ("https://github.com/o/r.git", "https://github.com/o/r", "git@github.com:o/r.git", "ssh://git@github.com/o/r"):
-            self.assertEqual(factory.frame_lines(url, "abc", ["a b.png"]), ["https://raw.githubusercontent.com/o/r/abc/a%20b.png"], url)
-        self.assertEqual(factory.frame_lines("/tmp/x.git", "abc", ["a.png"]), ["abc:a.png"])
+            self.assertEqual(factory.frame_lines(factory.GITHUB_REMOTE_RE.fullmatch(url).groups(), "abc", ["a b.png"]), ["https://raw.githubusercontent.com/o/r/abc/a%20b.png"], url)
+        self.assertEqual(factory.frame_lines(None, "abc", ["a.png"]), ["abc:a.png"])
 
     def test_a_stated_command_runs_in_a_shell_and_is_named_in_facts_and_comment(self):
         wt = self.task("t1")

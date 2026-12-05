@@ -7912,12 +7912,11 @@ def cmd_commands(args):
     return 0
 
 
-def frame_lines(url, commit, names):
-    """One line per frame: its raw.githubusercontent.com link when `url` is a GitHub remote, else `<commit>:<name>`."""
-    m = GITHUB_REMOTE_RE.fullmatch(url.strip())
-    if not m:
-        print(f"frames: {url.strip()} is not on github.com: no links, only <commit>:<name>", file=sys.stderr)
-    return [f"https://raw.githubusercontent.com/{m[1]}/{m[2]}/{commit}/{urllib.parse.quote(n)}" if m else f"{commit}:{n}" for n in names]
+def frame_lines(github, commit, names):
+    """One line per frame: its raw.githubusercontent.com link when `github` is (owner, name), else `<commit>:<name>`."""
+    if not github:
+        print("frames: the remote origin is not on github.com: no links, only <commit>:<name>", file=sys.stderr)
+    return [f"https://raw.githubusercontent.com/{github[0]}/{github[1]}/{commit}/{urllib.parse.quote(n)}" if github else f"{commit}:{n}" for n in names]
 
 
 def args_frames(parser):
@@ -7949,7 +7948,7 @@ def cmd_frames(args):
     parent = git("ls-remote", remote, ref, act=True).partition("\t")[0]
     commit = git("commit-tree", tree, *(("-p", parent) if parent else ()), "-m", "Screenshots", act=True)
     git("push", remote, f"{commit}:{ref}", act=True)
-    print("\n".join(frame_lines(git("remote", "get-url", remote), commit, names)))
+    print("\n".join(frame_lines(remote_repo(path), commit, names)))
     return 0
 
 
