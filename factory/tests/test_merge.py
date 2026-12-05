@@ -810,6 +810,7 @@ class PullMainTests(World):
 
 PENDING = [{"name": "test", "bucket": "pending"}]
 FAILED = [{"name": "test", "bucket": "fail"}]
+SENT_BACK = ["pr", "ready", "--undo", "worktree-t1"]  # the lander's send-back puts a red handed-over pull request to draft, by branch
 
 
 class SyncDraftTests(World):
@@ -826,7 +827,7 @@ class SyncDraftTests(World):
         cases = {
             "handed over, green, draft": (dict(prs=[pr(1, draft=True)]), [["pr", "ready", "1"]], "#1 ready for review\n"),
             "handed over, pending, draft": (dict(prs=[pr(1, draft=True)], checks=PENDING), [], ""),
-            "handed over, failed, ready": (dict(prs=[pr(1)], checks=FAILED), [["pr", "ready", "1", "--undo"]],
+            "handed over, failed, ready": (dict(prs=[pr(1)], checks=FAILED), [["pr", "ready", "1", "--undo"], SENT_BACK],
                                            "#1 back to draft: failed or cancelled checks: test\n"),
             "handed over, green, ready": (dict(prs=[pr(1)]), [], ""),
             "working, ready": (dict(prs=[pr(1)], state="working"), [["pr", "ready", "1", "--undo"]],
@@ -846,7 +847,8 @@ class SyncDraftTests(World):
                 code, out, _ = self.tick(**kw)
                 self.assertEqual(code, 0)
                 self.assertEqual(self.flips(), flips)
-                self.assertEqual("".join(l + "\n" for l in out.splitlines() if l.startswith("#1 ")), line)
+                sync = [l for l in out.splitlines() if l.startswith("#1 ") and not l.startswith(("#1 stopped", "#1 comment"))]  # not the send-back's
+                self.assertEqual("".join(l + "\n" for l in sync), line)
 
     def test_no_checks_in_a_repository_with_no_rules_change_no_flag_and_read_no_rules(self):
         for draft in (True, False):
@@ -858,10 +860,10 @@ class SyncDraftTests(World):
 
     def test_a_held_pull_request_with_red_checks_stays_ready(self):
         hold = {"stopped": {"1": {"head": SHA, "kind": "not-ours", "text": "t", "ts": iso(NOW)}}}
-        for label, (lander, flips) in {"held": (hold, []), "released": ({**hold, "unblocked": {"1": {}}}, [["pr", "ready", "1", "--undo"]]),
+        for label, (lander, flips) in {"held": (hold, []), "released": ({**hold, "unblocked": {"1": {}}}, [["pr", "ready", "1", "--undo"], SENT_BACK]),
                                      "held at another head": ({"stopped": {"1": {**hold["stopped"]["1"], "head": "old"}}},
-                                                              [["pr", "ready", "1", "--undo"]]),
-                                     "not held": ({}, [["pr", "ready", "1", "--undo"]])}.items():
+                                                              [["pr", "ready", "1", "--undo"], SENT_BACK]),
+                                     "not held": ({}, [["pr", "ready", "1", "--undo"], SENT_BACK])}.items():
             with self.subTest(label):
                 self.setUp()
                 factory.write_lander(SimpleNamespace(root=ROOT), lander)
@@ -880,7 +882,7 @@ class SyncDraftTests(World):
     def test_a_red_pull_request_the_sync_made_a_draft_is_ready_again_once_held(self):
         hold = {"stopped": {"1": {"head": SHA, "kind": "not-ours", "text": "t", "ts": iso(NOW)}}}
         self.tick([pr(1)], checks=FAILED)  # the tick's sync runs before the pass that holds it
-        self.assertEqual(self.flips(), [["pr", "ready", "1", "--undo"]])
+        self.assertEqual(self.flips(), [["pr", "ready", "1", "--undo"], SENT_BACK])
         self.setUp()
         factory.write_lander(SimpleNamespace(root=ROOT), hold)
         code, out, _ = self.tick([pr(1, draft=True)], checks=FAILED)
@@ -1022,11 +1024,11 @@ class SyncDraftTests(World):
         self.assertEqual(self.flips(), [["pr", "ready", "1"]])
         self.assertIn("#1 ready for review\n", out)
 
-    def test_the_cheap_tick_asks_github_once_for_the_list_and_once_per_checked_pull_request(self):
+    def test_the_cheap_tick_asks_github_once_for_the_list_and_twice_per_handed_over_pull_request(self):
         self.tick([pr(1), pr(2, draft=True)], tasks=["t1", "t2"])
         lists = [c for c in self.fake.calls if c[:5] == ["gh", "pr", "list", "--state", "open"] and factory.NOTICE_FIELDS in c]
         checks = [c for c in self.fake.calls if c[:3] == ["gh", "pr", "checks"] and not c[3].startswith("http")]  # not the watch's `ci-red-handover` reads
-        self.assertEqual((len(lists), len(checks)), (2, 2))  # the cheap tick's list, and the loop's
+        self.assertEqual((len(lists), len(checks)), (2, 4))  # the cheap tick's list; the sync's read and the lander loop's read of each
 
     def test_a_draft_whose_lead_went_back_to_work_is_not_merged_even_when_approved(self):
         code, out, _ = self.merge("1", prs=[pr(1, draft=True)], state="working")
