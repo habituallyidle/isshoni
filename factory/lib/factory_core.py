@@ -9597,7 +9597,7 @@ def lander_pass(repo, fallback, p, snap, line, updated):
     tip of the default branch each one was updated against. A handed-over pull request in no queue, or one stopped
     `unapproved`, is only checked, read-only, for a conflict and, when it has none, for failed or cancelled checks: either
     is sent back like a queued one, approved or not; pending, passing or unreadable checks stop nothing. A held one has its
-    checks read once and no log fetched: still red keeps the hold, anything else ends it."""
+    checks read once and no log fetched: still red or unreadable keeps the hold, green or pending ends it."""
     stops, behind, logs, state = {}, [], {}, read_lander(repo)
     if gone := state["unblocked"].keys() - {str(pr["number"]) for pr in snap}:
         write_lander(repo, {**state, "unblocked": {n: r for n, r in state["unblocked"].items() if n not in gone}})
