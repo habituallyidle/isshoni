@@ -8608,13 +8608,14 @@ def in_line(stops, front):
 
 
 def approve_items(repo, snap):
-    """The approve items of `snap`, oldest first: open pull requests, not draft, whose task is handed over and that carry no
-    approval at all (`new`, since the hand-over) or whose current head has an `unapproved` stop (`unapproved`, since the stop: an approval GitHub shows does not count)."""
-    declared, stopped, items = read_tasks(repo.root), read_lander(repo)["stopped"], []
+    """The approve items of `snap`, oldest first: open pull requests, not draft, not held (`held_at`), whose task is handed over and
+    that carry no approval at all (`new`, since the hand-over) or whose current head has an `unapproved` stop (`unapproved`, since
+    the stop: an approval GitHub shows does not count)."""
+    declared, lander, items = read_tasks(repo.root), read_lander(repo), []
     for pr in snap:
         slug = task_slug(repo, pr)
-        task, stop = declared.get(slug), stopped.get(str(pr["number"])) or {}
-        if pr["isDraft"] or not task or task["state"] != "handed-over":
+        task, stop = declared.get(slug), lander["stopped"].get(str(pr["number"])) or {}
+        if pr["isDraft"] or not task or task["state"] != "handed-over" or held_at(lander, pr):
             continue
         if not approved_at(pr):
             why = {"why": "new", "since": task["ts"]}

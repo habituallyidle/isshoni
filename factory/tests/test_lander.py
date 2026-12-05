@@ -869,6 +869,14 @@ class HoldTests(Loop):
         self.go("lander", at=NOW + 120)
         self.assertEqual(len([e for e in self.sim.log if e[0] == "checks"]), read)
 
+    def test_a_held_pull_request_with_no_approval_is_not_offered_for_approval_while_held(self):
+        self.sim.add(1, behind=False, approved=False, draft=True, checks=[RED_RUN])
+        self.go("watch")
+        self.assertEqual(self.lander_json()["stopped"]["1"]["kind"], "not-ours")
+        self.sim.prs[1]["draft"] = False  # what the draft sync does for a held one
+        repo = SimpleNamespace(root=ROOT, tasks=[{"path": f"{WT}/t1", "branch": "worktree-t1"}])
+        self.assertEqual(factory.approve_items(repo, [self.sim.listed(1)]), [])
+
     def test_1_a_red_check_that_fails_without_the_branch_is_held_and_not_sent_back(self):
         self.sim.add(1, behind=False, checks=[RED_RUN])
         code, out, _ = self.go("lander")
