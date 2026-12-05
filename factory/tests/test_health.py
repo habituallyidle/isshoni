@@ -1135,7 +1135,7 @@ class MissTests(Harness):
 
 
 EVIDENCE = {"sent_back": [iso(NOW - HOUR)], "files": ["a.txt"], "pr": 7,
-            "others": [{"slug": "y", "state": "working", "files": ["a.txt"]}]}
+            "others": [{"slug": "y", "state": "working", "landing": False, "files": ["a.txt"]}]}
 
 
 class ChurningTests(Harness):
@@ -1146,8 +1146,11 @@ class ChurningTests(Harness):
     def test_the_criterion_fires_for_each_task_with_evidence_and_names_what_it_needs(self):
         [(slug, subject, detail)] = check("churning", self.p)
         self.assertEqual((slug, subject), ("x", "#7"))
-        for text in (iso(NOW - HOUR), "a.txt", "y (working) on a.txt"):
+        for text in (iso(NOW - HOUR), "a.txt", "y (working, not landing) on a.txt"):
             self.assertIn(text, detail)
+        both = {**EVIDENCE, "others": [*EVIDENCE["others"], {"slug": "z", "state": "handed-over", "landing": True, "files": ["a.txt"]}]}
+        [(_, _, detail)] = check("churning", pic(declared=self.p["declared"], churn={"x": both}))
+        self.assertIn("z (handed-over, landing) on a.txt", detail)
         self.assertEqual(check("churning", pic(churn={})), [])
 
     def test_churning_uses_the_ticks_snapshot_and_asks_gh_for_none_of_its_own(self):
@@ -1156,8 +1159,9 @@ class ChurningTests(Harness):
         with mock.patch.object(factory, "snapshot", side_effect=AssertionError("a second gh pr list")), \
                 mock.patch.object(factory, "queue_send_backs", lambda repo, slug: [iso(NOW)]), \
                 mock.patch.object(factory, "task_slug", lambda repo, pr: "x"), \
-                mock.patch.object(factory, "churn", lambda repo, slug, pr: {"sent_back": [], "files": ["a"], "others": []}):
-            self.assertEqual(list(factory.churning(pic(declared=declared, snap=snap))), ["x"])
+                mock.patch.object(factory, "landing", lambda repo, snap: {"y"}), \
+                mock.patch.object(factory, "churn", lambda repo, slug, pr, ready: {"sent_back": [], "files": ["a"], "others": [], "ready": ready}):
+            self.assertEqual(factory.churning(pic(declared=declared, snap=snap))["x"]["ready"], {"y"})
 
     def test_it_is_a_fact_of_every_tick(self):
         self.assertTrue(factory.FACTS["churning"][1])
@@ -1172,7 +1176,8 @@ class ChurningTests(Harness):
         with mock.patch.object(factory, "snapshot", lambda repo: asked.append(1) or [{"number": 7, "headRefName": "worktree-x"}]), \
                 mock.patch.object(factory, "queue_send_backs", lambda repo, slug: [iso(NOW)]), \
                 mock.patch.object(factory, "task_slug", lambda repo, pr: "x"), \
-                mock.patch.object(factory, "churn", lambda repo, slug, pr: {"sent_back": [], "files": ["a"], "others": []}):
+                mock.patch.object(factory, "landing", lambda repo, snap: set()), \
+                mock.patch.object(factory, "churn", lambda repo, slug, pr, ready: {"sent_back": [], "files": ["a"], "others": []}):
             self.assertEqual(factory.churning(pic(declared=declared)), {"x": {"sent_back": [], "files": ["a"], "others": [], "pr": 7}})
         self.assertEqual(asked, [1])
 
