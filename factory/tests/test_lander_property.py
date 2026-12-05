@@ -13,7 +13,7 @@ from unittest import mock
 from test_factory import ROOT, WT, factory
 from test_health import NOW, iso
 from test_lander import GREEN, PENDING, RED, Loop, Sim
-from test_merge import comment, event, review
+from test_merge import comment, review
 
 DEFAULT_SEED = 20261121
 SEED = int(os.environ.get("LANDER_PROPERTY_SEED", DEFAULT_SEED))
@@ -34,13 +34,12 @@ def pending(answer):
 
 
 class Truth(Sim):
-    """Sim with what the property test needs: the human's verdicts (an approving review or `lgtm`, with whether the pull request
-    was ready when it was given, and a request for changes) and every change of the draft flag, each at the moment it happens
-    and served as GitHub would; and the facts the invariants are judged by, recorded at the moment each happens."""
+    """Sim with what the property test needs: the human's verdicts (an approving review or `lgtm`, on a draft or a ready pull
+    request alike, and a request for changes), each at the moment it happens and served as GitHub would; and the facts the invariants are judged by, recorded at the moment each happens."""
 
     def __init__(self):
         super().__init__()
-        self.verdicts, self.flips, self.t = defaultdict(list), defaultdict(list), 0  # n -> [(time, "review" | "comment", state, ready)]; n -> [(time, event)]
+        self.verdicts, self.t = defaultdict(list), 0  # n -> [(time, "review" | "comment", state)]
         self.state, self.first = {}, {}  # n -> task state; n -> first hand-over
         self.parents = {}  # lander head -> (old head, tip it merged)
         self.red, self.slow, self.leads = set(), set(), 0
@@ -58,21 +57,18 @@ class Truth(Sim):
         return BASE + self.t
 
     def flag(self, n, draft):
-        """Set the draft flag of #n, and record the change as GitHub does."""
+        """Set the draft flag of #n, and record the change."""
         if self.prs[n]["draft"] != draft:
             self.prs[n]["draft"] = draft
-            self.flips[n].append((self.stamp(), "convert_to_draft" if draft else "ready_for_review"))
             self.flipped.append(n)
 
     def counts(self, n):
-        """Whether #n carries an approval that counts: the human's newest verdict, leaving out an approval given while it was a
-        draft, approves."""
-        kept = [state for _, _, state, ready in self.verdicts[n] if state != "APPROVED" or ready]
-        return bool(kept) and kept[-1] == "APPROVED"
+        """Whether #n carries an approval that counts: the human's newest verdict approves."""
+        return bool(self.verdicts[n]) and self.verdicts[n][-1][2] == "APPROVED"
 
     def listed(self, n):
         """What `gh pr list` shows of the verdicts: the newest review, and each `lgtm` comment."""
-        reviews = [(at, state) for at, kind, state, _ in self.verdicts[n] if kind == "review"]
+        reviews = [(at, state) for at, kind, state in self.verdicts[n] if kind == "review"]
         return {**super().listed(n), "latestReviews": [{"state": reviews[-1][1], "submittedAt": iso(reviews[-1][0])}] if reviews else [],
                 "comments": [{"body": "lgtm", "createdAt": iso(at), "authorAssociation": "OWNER"}
                              for at, kind, *_ in self.verdicts[n] if kind == "comment"]}
@@ -105,9 +101,9 @@ class Truth(Sim):
             self.red.discard(n)
             return [self.row(n, "handed-over", at)]
         if kind in ("approve", "approve_draft"):  # by a review or by an `lgtm`, as `args[1]` says
-            self.verdicts[n].append((self.stamp(), "comment" if args[1] else "review", "APPROVED", not p["draft"]))
+            self.verdicts[n].append((self.stamp(), "comment" if args[1] else "review", "APPROVED"))
         elif kind == "request_changes":
-            self.verdicts[n].append((self.stamp(), "review", "CHANGES_REQUESTED", True))
+            self.verdicts[n].append((self.stamp(), "review", "CHANGES_REQUESTED"))
         elif kind == "commit":
             p.update(head=self.lead_head(n), checks=[RED] if n in self.red else [GREEN])
         elif kind == "conflict":
@@ -155,13 +151,11 @@ class Truth(Sim):
         return super().handle(a, cwd)
 
     def truthfully(self, a):
-        """The answers Sim does not give as the modelled world would: the verdicts and the draft-flag events of a pull request."""
-        if a[:2] == ["gh", "api"] and (m := re.search(r"(pulls|issues)/(\d+)/(reviews|comments|events)$", a[-1])):
+        """The answers Sim does not give as the modelled world would: the verdicts of a pull request."""
+        if a[:2] == ["gh", "api"] and (m := re.search(r"(pulls|issues)/(\d+)/(reviews|comments)$", a[-1])):
             n = int(m[2])
-            if m[3] == "events":
-                found = [event(name, at) for at, name in self.flips[n]]
-            elif m[3] == "reviews":
-                found = [review(state, at, n=n) for at, kind, state, _ in self.verdicts[n] if kind == "review"]
+            if m[3] == "reviews":
+                found = [review(state, at, n=n) for at, kind, state in self.verdicts[n] if kind == "review"]
             else:
                 found = [comment(at=at, login="dev", n=n) for at, kind, *_ in self.verdicts[n] if kind == "comment"]
             return 0, json.dumps([found]), ""
@@ -195,7 +189,7 @@ class Rig(Loop):
         sim = self.sim
         for m in sim.merges:
             if not m["approved"]:
-                return "approved", f"#{m['n']} merged with no approval that was given while it was ready and has not been withdrawn"
+                return "approved", f"#{m['n']} merged with no approval that has not been withdrawn since"
             bad = [word for word, yes in (("behind", m["behind"]), ("a draft", m["draft"]), ("conflicting", m["conflict"]),
                                           ("not green", not m["green"]), ("not handed over", not m["handed"])) if yes]
             if bad:
@@ -336,9 +330,6 @@ class PropertyTests(unittest.TestCase):
 
     def test_a_pull_request_that_is_not_the_front_is_sent_back_all_the_same(self):
         self.bites("front-only", in_line=lambda stops, front: stops)
-
-    def test_an_approval_given_on_a_draft_counts(self):
-        self.bites("approved", was_draft=lambda events, pr, when: False)
 
     def test_a_request_for_changes_does_not_withdraw(self):
         real = factory.verdicts
