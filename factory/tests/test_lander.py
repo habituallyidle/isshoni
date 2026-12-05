@@ -1646,6 +1646,7 @@ class AttemptStackTests(unittest.TestCase):
         self.assertEqual((self.levelled, self.asked), (["t1", "t2", "t3"], 2))
 
     def test_the_bottom_lands_when_the_worktree_of_a_member_above_it_is_stale(self):
+        """`attempt` adds no check of its own on the members above: the gate itself is `StackMergeTests`'."""
         self.rows[0]["head"] = "sha-1"
         self.assertEqual(self.attempt(), ("merge", "done"))
         self.assertEqual((self.levelled, self.asked), ([], 1))

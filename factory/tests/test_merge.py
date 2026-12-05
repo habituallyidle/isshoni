@@ -1469,11 +1469,13 @@ class StackMergeTests(World):
         self.assertIn("sha=sha-2", put)
         self.assertEqual([c for c in self.fake.calls if c[:3] in (["gh", "pr", "view"], ["gh", "pr", "checks"]) and c[3] == "3"], [])
 
-    def test_a_stack_view_with_other_branches_stops_before_the_rebase(self):
-        view = raw({"trunk": "main", "branches": [{"name": "worktree-t1", "head": SHA, "base": "b"}]})
-        self.rebased(extra={("gh", "stack", "view", "--json"): view})
-        self.assertEqual(self.kinds[0][0], "stack")
-        self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (0, 0))
+    def test_a_stack_view_whose_first_branches_are_not_the_prefix_stops_before_the_rebase(self):
+        for names in (["worktree-t1"], ["worktree-t2", "worktree-t1", "worktree-t3"], ["other", "worktree-t1", "worktree-t2", "worktree-t3"]):
+            with self.subTest(names=names):
+                view = raw({"trunk": "main", "branches": [{"name": n, "head": SHA, "base": "b"} for n in names]})
+                self.rebased(extra={("gh", "stack", "view", "--json"): view})
+                self.assertEqual(self.kinds[0][0], "stack")
+                self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (0, 0))
 
     def test_a_conflict_in_the_rebase_is_kind_stack_and_pushes_nothing(self):
         self.rebased(extra={("gh", "stack", "rebase"): (3, "", "CONFLICT in a.txt\n")})
