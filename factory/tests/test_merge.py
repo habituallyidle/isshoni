@@ -879,7 +879,7 @@ class SyncDraftTests(World):
                 self.assertEqual(code, 0)
                 self.assertEqual(self.flips(), flips)
 
-    def test_a_red_pull_request_the_sync_made_a_draft_is_ready_again_once_held(self):
+    def test_a_red_pull_request_the_sync_made_a_draft_is_made_ready_by_the_sync_and_sent_back_by_the_loop(self):
         hold = {"stopped": {"1": {"head": SHA, "kind": "not-ours", "text": "t", "ts": iso(NOW)}}}
         self.tick([pr(1)], checks=FAILED)  # the tick's sync runs before the pass that holds it
         self.assertEqual(self.flips(), [["pr", "ready", "1", "--undo"], SENT_BACK])

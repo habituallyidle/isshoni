@@ -9623,9 +9623,11 @@ def lander_pass(repo, fallback, p, snap, line, updated):
             if files := conflicting_files(repo, pr):
                 stops[pr["number"]] = (pr, "conflict", f"conflicts with {repo.default} in {', '.join(files)}")
             else:
+                red = None
                 with contextlib.suppress(NotEvaluated):  # unreadable checks stop nothing
-                    if (red := checks_stop(p, str(pr["number"]))) and red[1].startswith("failed or cancelled checks"):
-                        stops[pr["number"]] = (pr, *after_red(repo, pr, red, logs, hold=False))
+                    red = checks_stop(p, str(pr["number"]))
+                if red and red[1].startswith("failed or cancelled checks"):
+                    stops[pr["number"]] = (pr, *after_red(repo, pr, red, logs, hold=False))
     flight, tip = held(read_lander(repo), stops), lambda: repo.git("rev-parse", f"{repo.remote}/{repo.default}")[1].strip()
     for pr, kind in behind:
         n, files = pr["number"], conflicting_files(repo, pr)
