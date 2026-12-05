@@ -1139,7 +1139,8 @@ def clone_answers(names=("worktree-t1", "worktree-t2", "worktree-t3")):
 
 
 class StackMergeTests(World):
-    """The bottom of an open GitHub stack: one `merge-async` call on the top, or nothing; a rebase when GitHub refuses it as behind."""
+    """The bottom of an open GitHub stack: one `merge-async` call on the top of its longest landable prefix; a rebase of that
+    prefix when GitHub refuses it as behind."""
 
     def stacked(self, *argv, prs=None, reviews=None, extra=None, **kw):
         prs = prs or [pr(1), pr(2, base="worktree-t1", sha="sha-2"), pr(3, base="worktree-t2", sha="sha-3")]
@@ -1173,12 +1174,28 @@ class StackMergeTests(World):
     def count(self, *prefix):
         return sum(c[:len(prefix)] == list(prefix) for c in self.fake.calls)
 
+    def landing(self, n):
+        """The answers of a `merge-async` call on #n that merges."""
+        path = MERGE_ASYNC.replace("pulls/3", f"pulls/{n}")
+        return {(*PUT[:-1], path): ACCEPTED, (*POLL[:-1], f"{path}/u-1"): async_status("merged")}
+
+    def puts(self):
+        """(path, sha) of every `merge-async` call."""
+        return [(c[len(PUT) - 1], c[len(PUT) + 1]) for c in self.fake.calls if c[:len(PUT) - 1] == list(PUT[:-1])]
+
+    def merged(self):
+        return [r["pr"] for r in self.queued() if r["step"] == "merged"]
+
+    def nothing_started_but_the_call(self):
+        self.assertEqual([self.count("git", "clone"), self.count("gh", "stack")], [0, 0])
+        self.assertEqual(self.gh_mutations(), [])
+
     def nothing_started(self):
         """No PUT, no clone, no `gh stack` command, no `gh pr` mutation."""
         self.assertEqual([self.count(*p) for p in (PUT, ("git", "clone"), ("gh", "stack"))], [0, 0, 0])
         self.assertEqual(self.gh_mutations(), [])
 
-    def test_the_call_polls_until_merged_and_the_whole_stack_counts_as_merged(self):
+    def test_a_clean_stack_lands_whole_with_one_call_on_its_top_and_the_whole_stack_counts_as_merged(self):
         code, out, _ = self.stacked("1")
         self.assertEqual(code, 0)
         put = next(c for c in self.fake.calls if c[:len(PUT)] == list(PUT))
@@ -1188,6 +1205,15 @@ class StackMergeTests(World):
         self.assertEqual([out.count(f"#{n} merged https://x/pull/{n}\n") for n in (1, 2, 3)], [1, 1, 1])
         self.assertEqual([r["pr"] for r in self.queued() if r["step"] == "merged"], [1, 2, 3])
         self.assertEqual(self.count("git", "clone"), 0)
+
+    def test_a_bottom_lands_alone_when_the_member_above_it_is_not_on_top_of_it_and_would_conflict_in_a_rebase(self):
+        code, out, _ = self.stacked("1", extra={**self.landing(1), ("git", "merge-base", "--is-ancestor", "sha-1", "sha-2"): (1, "", ""),
+                                                ("gh", "stack", "rebase"): (3, "", "CONFLICT in a.txt\n"), POLL: async_status("failed")})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.puts(), [("repos/{owner}/{repo}/pulls/1/merge-async", "sha=sha-1")])
+        self.nothing_started_but_the_call()
+        self.assertEqual([out.count(f"#{n} merged") for n in (1, 2, 3)], [1, 0, 0])
+        self.assertEqual(self.merged(), [1])
 
     def test_the_clean_after_a_stack_merge_removes_the_members_in_a_real_repository(self):
         """The merge is faked as above; `run_clean` is the real one, over the merged-stack repository of the end-to-end tests."""
@@ -1241,33 +1267,36 @@ class StackMergeTests(World):
         self.assertEqual(self.count(*POLL), 3)
         self.assertEqual([r for r in self.queued() if r["step"] == "merged"], [])
 
-    def test_a_member_that_fails_the_gate_stops_the_whole_stack_before_any_call(self):
+    def test_a_member_that_fails_the_gate_is_left_out_and_the_prefix_below_it_lands(self):
         red = [{"name": "test", "bucket": "fail"}]
         cases = {
-            "unapproved": (dict(reviews={3: []}), "unapproved", "stack member #3: not approved on GitHub"),
-            "red": (dict(checks={1: GREEN, 2: GREEN, 3: red}), "ci", "stack member #3: failed or cancelled checks: test"),
-            "not handed over": (dict(state={"t1": "handed-over", "t2": "handed-over", "t3": "working"}), "handover",
-                                "stack member #3: task t3 is in phase"),
-            "base chain": (dict(prs=[pr(1), pr(2, base="worktree-t1", sha="sha-2"), pr(3, base="main", sha="sha-3")]), "stack",
-                           "stack member #3: its base main is not worktree-t2"),
+            "unapproved": dict(reviews={2: []}),
+            "red": dict(checks={1: GREEN, 2: red, 3: GREEN}),
+            "not handed over": dict(state={"t1": "handed-over", "t2": "working", "t3": "handed-over"}),
+            "base chain": dict(prs=[pr(1), pr(2, base="main", sha="sha-2"), pr(3, base="worktree-t2", sha="sha-3")]),
+            "approval unreadable": dict(extra={("gh", "api", "--paginate", "--slurp", REVIEWS % 2): (1, "[]", "unexpected end of JSON input")}),
+            "no check where none is required": dict(checks={1: GREEN, 2: NO_CHECKS, 3: GREEN}, extra=RULES_NONE),
         }
-        for label, (kw, kind, text) in cases.items():
+        for label, kw in cases.items():
             with self.subTest(label):
                 self.setUp()
+                kw["extra"] = {**self.landing(1), **kw.get("extra", {})}
                 code, out, _ = self.stacked("1", **kw)
-                self.assertEqual(code, 1)
-                self.assertEqual((self.kinds[0][0], self.kinds[0][1][:len(text)]), (kind, text))
-                self.nothing_started()
+                self.assertEqual(code, 0)
+                self.assertEqual(self.puts(), [("repos/{owner}/{repo}/pulls/1/merge-async", "sha=sha-1")])
+                self.assertEqual(self.merged(), [1])
+                self.assertEqual([out.count(f"#{n} merged") for n in (1, 2, 3)], [1, 0, 0])
+                self.nothing_started_but_the_call()
 
-    def test_a_failed_reviews_read_of_a_member_is_a_pending_stop_naming_it(self):
-        code, out, _ = self.stacked("1", extra={("gh", "api", "--paginate", "--slurp", REVIEWS % 2): (1, "[]", "unexpected end of JSON input")})
-        self.assertEqual(self.kinds, [("pending", "stack member #2: could not read its approval on GitHub: "
-                                                  "gh api --paginate failed: unexpected end of JSON input")])
-        self.nothing_started()
+    def test_a_member_above_a_failing_one_is_left_out_with_it(self):
+        code, out, _ = self.stacked("1", reviews={3: []}, extra=self.landing(2))
+        self.assertEqual((code, self.puts()), (0, [("repos/{owner}/{repo}/pulls/2/merge-async", "sha=sha-2")]))
+        self.assertEqual(self.merged(), [1, 2])
 
-    def test_no_check_on_a_member_where_the_rules_require_none_stops_no_ci_before_any_call(self):
-        self.stacked("1", checks={1: GREEN, 2: GREEN, 3: NO_CHECKS}, extra=RULES_NONE)
-        self.assertEqual(self.kinds, [("no-ci", f"stack member #3: {NO_CI}")])
+    def test_a_bottom_that_fails_the_gate_stops_with_its_own_reason(self):
+        code, out, _ = self.stacked("1", checks={1: [{"name": "test", "bucket": "fail"}], 2: GREEN, 3: GREEN})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.kinds, [("ci", "failed or cancelled checks: test")])
         self.nothing_started()
 
     def no_checks_behind(self, *argv, behind=True, checks=None, **kw):
@@ -1279,24 +1308,31 @@ class StackMergeTests(World):
     def test_a_stack_with_no_checks_that_is_behind_is_rebased_to_start_them(self):
         code, out, _ = self.no_checks_behind("1")
         self.assertEqual([self.count(*s) for s in CLONE_STEPS], [1, 1, 1, 1, 1])
+        self.assertEqual(self.count("gh", "stack", "rebase", "--downstack", "worktree-t3"), 1)
         self.assertEqual((self.count(*PUT), self.count("gh", "pr", "checks", "1")), (0, 1))
         self.assertEqual(self.kinds[0][0], "pending")
         self.assertIn("(behind)", self.kinds[0][1])
 
-    def test_a_stack_with_no_checks_on_an_upper_member_that_is_behind_is_rebased(self):
-        self.no_checks_behind("1", checks={1: GREEN, 2: NO_CHECKS, 3: GREEN})
-        self.assertEqual([self.count(*s) for s in CLONE_STEPS], [1, 1, 1, 1, 1])
-        self.assertEqual(self.kinds[0][0], "pending")
-        self.assertIn("(behind)", self.kinds[0][1])
+    def test_a_member_above_a_bottom_with_checks_that_has_none_is_left_out_and_nothing_is_rebased(self):
+        self.no_checks_behind("1", checks={1: GREEN, 2: NO_CHECKS, 3: GREEN}, extra=self.landing(1))
+        self.assertEqual(self.puts(), [("repos/{owner}/{repo}/pulls/1/merge-async", "sha=sha-1")])
+        self.nothing_started_but_the_call()
 
     def test_a_stack_with_no_checks_that_is_not_behind_stops_ci_and_is_not_rebased(self):
         self.no_checks_behind("1", behind=False)
         self.assertEqual(self.kinds, [("ci", CHECKS_TO_COME)])
         self.nothing_started()
 
-    def test_a_stack_with_no_checks_and_an_unapproved_member_returns_the_first_stop_without_a_rebase(self):
+    def test_a_stack_with_no_checks_and_an_unapproved_member_above_rebases_the_prefix_below_it(self):
         self.no_checks_behind("1", reviews={3: []})
-        self.assertEqual(self.kinds, [("ci", CHECKS_TO_COME)])
+        self.assertEqual([self.count(*s) for s in CLONE_STEPS], [1, 1, 1, 1, 1])
+        self.assertEqual(self.count("gh", "stack", "rebase", "--downstack", "worktree-t2"), 1)
+        self.assertEqual([r["pr"] for r in self.queued() if r["step"] == "rebased"], [1, 2])
+        self.assertEqual(self.kinds[0][0], "pending")
+
+    def test_a_stack_whose_bottom_has_no_checks_and_is_unapproved_returns_the_stop_without_a_rebase(self):
+        self.no_checks_behind("1", state={"t1": "working", "t2": "handed-over", "t3": "handed-over"})
+        self.assertEqual(self.kinds[0][0], "handover")
         self.nothing_started()
 
     def test_a_dry_run_of_a_stack_with_no_checks_returns_the_stop_and_rebases_nothing(self):
@@ -1304,11 +1340,10 @@ class StackMergeTests(World):
         self.assertEqual(self.kinds, [("ci", CHECKS_TO_COME)])
         self.nothing_started()
 
-    def test_a_member_the_word_names_with_an_unnamed_unapproved_member_above_stops_unapproved(self):
-        code, out, _ = self.stacked("1", reviews={2: []})
-        self.assertEqual(self.kinds[0][0], "unapproved")
-        self.assertIn("#1 stopped: stack member #2: not approved on GitHub", out)
-        self.nothing_started()
+    def test_a_member_the_word_names_with_an_unnamed_unapproved_member_above_lands_alone(self):
+        code, out, _ = self.stacked("1", reviews={2: []}, extra=self.landing(1))
+        self.assertEqual((code, self.merged()), (0, [1]))
+        self.assertEqual(self.puts(), [("repos/{owner}/{repo}/pulls/1/merge-async", "sha=sha-1")])
 
     def rebased(self, **kw):
         """A pass of a stack that GitHub refuses as behind: one clone, `checkout`, `rebase`, `push`."""
@@ -1321,18 +1356,19 @@ class StackMergeTests(World):
         self.assertEqual(code, 1)
         self.assertEqual([self.count(*s) for s in CLONE_STEPS], [1, 1, 1, 1, 1])
         self.assertEqual((self.count(*PUT), self.count("git", "merge", "--no-edit")), (1, 0))
+        self.assertEqual(self.count("gh", "stack", "rebase", "--downstack", "worktree-t3"), 1)
         self.assertEqual(self.kinds, [("pending", "its stack was rebased onto main in this pass (behind): "
                                                   "it merges on a later pass, on green heads")])
         self.assertEqual([(r["pr"], r["head"], r["new"]) for r in self.queued() if r["step"] == "rebased"],
                          [(1, "sha-1", "new-1"), (2, "sha-2", "new-2"), (3, "sha-3", "new-3")])
         self.assertEqual([r for r in self.queued() if r["step"] == "merged"], [])
 
-    def test_a_stack_that_is_not_linear_is_rebased_without_a_call(self):
-        code, out, _ = self.stacked("1", extra={("git", "merge-base", "--is-ancestor", "sha-1", "sha-2"): (1, "", "")})
-        self.assertEqual(self.count(*PUT), 0)
+    def test_a_refusal_while_behind_rebases_only_the_prefix_that_was_called_and_accepts_more_branches_in_the_view(self):
+        self.rebased(reviews={3: []}, extra={**self.landing(2), POLL[:-1] + (f"{MERGE_ASYNC.replace('pulls/3', 'pulls/2')}/u-1",): async_status("failed", BEHIND_TEXT)})
+        self.assertEqual(self.count("gh", "stack", "rebase", "--downstack", "worktree-t2"), 1)
         self.assertEqual(self.count("gh", "stack", "push"), 1)
+        self.assertEqual([(r["pr"], r["new"]) for r in self.queued() if r["step"] == "rebased"], [(1, "new-1"), (2, "new-2")])
         self.assertEqual(self.kinds[0][0], "pending")
-        self.assertIn("(#2 is not on top of #1)", self.kinds[0][1])
 
     def test_a_remote_head_that_changed_stops_before_the_push(self):
         self.rebased(extra={("git", "ls-remote", "origin", "refs/heads/worktree-t1"): (0, "9999999999\trefs/heads/x\n", "")})
@@ -1383,11 +1419,13 @@ class StackMergeTests(World):
         self.assertIn("sha=sha-2", put)
         self.assertEqual([c for c in self.fake.calls if c[:3] in (["gh", "pr", "view"], ["gh", "pr", "checks"]) and c[3] == "3"], [])
 
-    def test_a_stack_view_with_other_branches_stops_before_the_rebase(self):
-        view = raw({"trunk": "main", "branches": [{"name": "worktree-t1", "head": SHA, "base": "b"}]})
-        self.rebased(extra={("gh", "stack", "view", "--json"): view})
-        self.assertEqual(self.kinds[0][0], "stack")
-        self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (0, 0))
+    def test_a_stack_view_whose_first_branches_are_not_the_prefix_stops_before_the_rebase(self):
+        for names in (["worktree-t1"], ["worktree-t2", "worktree-t1", "worktree-t3"], ["other", "worktree-t1", "worktree-t2", "worktree-t3"]):
+            with self.subTest(names=names):
+                view = raw({"trunk": "main", "branches": [{"name": n, "head": SHA, "base": "b"} for n in names]})
+                self.rebased(extra={("gh", "stack", "view", "--json"): view})
+                self.assertEqual(self.kinds[0][0], "stack")
+                self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (0, 0))
 
     def test_a_conflict_in_the_rebase_is_kind_stack_and_pushes_nothing(self):
         self.rebased(extra={("gh", "stack", "rebase"): (3, "", "CONFLICT in a.txt\n")})
@@ -1403,16 +1441,19 @@ class StackMergeTests(World):
         for i in steps:
             self.assertEqual((self.fake.envs[i]["GH_TOKEN"], self.fake.inputs[i], self.fake.timeouts[i]), ("tok", "", 300))
 
-    def test_a_dry_run_calls_nothing_and_says_when_the_stack_would_be_rebased(self):
+    def test_a_dry_run_calls_nothing_and_says_what_would_merge(self):
         code, out, _ = self.stacked("1", "--dry-run")
         self.assertEqual(code, 0)
         self.assertIn("#1 would merge\n", out)
         self.assertIn("#2 would merge with its stack\n", out)
+        self.assertIn("#3 would merge with its stack\n", out)
         self.nothing_started()
-        self.setUp()
-        code, out, _ = self.stacked("1", "--dry-run", extra={("git", "merge-base", "--is-ancestor", "sha-1", "sha-2"): (1, "", "")})
-        self.assertEqual(code, 1)
-        self.assertIn("#1 would stop: its stack would be rebased first: #2 is not on top of #1", out)
+
+    def test_a_dry_run_names_only_the_prefix_that_would_merge(self):
+        code, out, _ = self.stacked("1", "--dry-run", extra={("git", "merge-base", "--is-ancestor", "sha-2", "sha-3"): (1, "", "")})
+        self.assertEqual(code, 0)
+        self.assertIn("#2 would merge with its stack\n", out)
+        self.assertNotIn("#3", out)
         self.nothing_started()
 
     def test_a_rebased_stack_levels_each_members_worktree_right_after_the_push(self):
