@@ -9595,8 +9595,9 @@ def lander_pass(repo, fallback, p, snap, line, updated):
     """One full pass over `line`: (whether a pull request merged, the stops {n: (pr, kind, line)}, the numbers in flight).
     At most one pull request is brought up to date, and none while another waits for its checks; `updated` keeps the
     tip of the default branch each one was updated against. A handed-over pull request in no queue, or one stopped
-    `unapproved`, is only checked, read-only, for a conflict and, when it has none and is not held, for failed or
-    cancelled checks: either is sent back like a queued one, approved or not; pending, passing or unreadable checks stop nothing."""
+    `unapproved`, is only checked, read-only, for a conflict and, when it has none, for failed or cancelled checks: either
+    is sent back like a queued one, approved or not; pending, passing or unreadable checks stop nothing. A held one has its
+    checks read once and no log fetched: still red keeps the hold, anything else ends it."""
     stops, behind, logs, state = {}, [], {}, read_lander(repo)
     if gone := state["unblocked"].keys() - {str(pr["number"]) for pr in snap}:
         write_lander(repo, {**state, "unblocked": {n: r for n, r in state["unblocked"].items() if n not in gone}})
@@ -9624,7 +9625,10 @@ def lander_pass(repo, fallback, p, snap, line, updated):
                 and not pr["isCrossRepository"] and declared.get(task_slug(repo, pr), {}).get("state") == "handed-over" and fetched(p, pr):
             if files := conflicting_files(repo, pr):
                 stops[pr["number"]] = (pr, "conflict", f"conflicts with {repo.default} in {', '.join(files)}")
-            elif not held_at(state, pr) and (red := failed_checks(p, pr["number"])):
+            elif old := held_at(state, pr):
+                if still_red(p, pr["number"]):
+                    stops[pr["number"]] = (pr, "not-ours", old["text"])
+            elif red := failed_checks(p, pr["number"]):
                 stops[pr["number"]] = (pr, *after_red(repo, pr, red, logs))
     flight, tip = held(read_lander(repo), stops), lambda: repo.git("rev-parse", f"{repo.remote}/{repo.default}")[1].strip()
     for pr, kind in behind:

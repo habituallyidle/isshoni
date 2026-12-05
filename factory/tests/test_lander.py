@@ -859,23 +859,32 @@ class HoldTests(Loop):
         self.sim.comments.clear()
         return self.go("lander", at=NOW + 120)
 
-    def test_a_held_pull_request_with_no_approval_has_its_checks_read_no_more(self):
+    def test_a_held_pull_request_with_no_approval_has_its_checks_read_but_no_log_fetched_nor_anything_said_again(self):
         self.sim.add(1, behind=False, approved=False, checks=[RED_RUN])
         code, out, _ = self.go("lander")
         self.assertIn("#1 stopped not-ours:", out)
         self.assertEqual(self.sim.events("undo"), [])
-        read = len([e for e in self.sim.log if e[0] == "checks"])
+        read, reads = len([e for e in self.sim.log if e[0] == "checks"]), list(self.sim.log_reads)
         self.assertGreater(read, 0)
         self.go("lander", at=NOW + 120)
-        self.assertEqual(len([e for e in self.sim.log if e[0] == "checks"]), read)
+        self.assertGreater(len([e for e in self.sim.log if e[0] == "checks"]), read)
+        self.assertEqual((self.sim.log_reads, len(self.sim.lines), len(self.sim.comments)), (reads, 1, 1))
 
-    def test_a_held_pull_request_with_no_approval_is_not_offered_for_approval_while_held(self):
+    def test_a_held_pull_request_with_no_approval_is_never_offered_for_approval_nor_flipped_while_held_and_a_green_check_ends_the_hold(self):
         self.sim.add(1, behind=False, approved=False, draft=True, checks=[RED_RUN])
-        self.go("watch")
-        self.assertEqual(self.lander_json()["stopped"]["1"]["kind"], "not-ours")
-        self.sim.prs[1]["draft"] = False  # what the draft sync does for a held one
         repo = SimpleNamespace(root=ROOT, tasks=[{"path": f"{WT}/t1", "branch": "worktree-t1"}])
-        self.assertEqual(factory.approve_items(repo, [self.sim.listed(1)]), [])
+        drafts = []
+        for tick in range(4):
+            self.go("watch", at=NOW + 120 * tick)
+            self.assertEqual(self.lander_json()["stopped"]["1"]["kind"], "not-ours")
+            self.assertEqual(factory.approve_items(repo, [self.sim.listed(1)]), [])
+            drafts.append(self.sim.prs[1]["draft"])
+        self.assertEqual(len(set(drafts[1:])), 1)
+        self.assertEqual((len(self.sim.lines), len(self.sim.comments), len(self.sim.log_reads)), (1, 1, 2))
+        self.sim.prs[1]["checks"] = [GREEN]
+        self.go("watch", at=NOW + 120 * 4)
+        self.assertNotIn("1", self.lander_json()["stopped"])
+        self.assertEqual([i["number"] for i in factory.approve_items(repo, [self.sim.listed(1)])], [1])
 
     def test_1_a_red_check_that_fails_without_the_branch_is_held_and_not_sent_back(self):
         self.sim.add(1, behind=False, checks=[RED_RUN])
