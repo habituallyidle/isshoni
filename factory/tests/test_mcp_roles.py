@@ -104,7 +104,7 @@ class McpAccessTests(InScratchStore):
     def test_production_access_not_asked_blocks_the_grant(self):
         factory.repo_state(ROOT, "ops-access", "json").unlink()
         code, _, err = self.cli("grant", "--role", "lead", GET)
-        self.assertEqual((code, err), (2, "factory: mcp: answer production access first: factory ops grant ... or factory ops decline --words ...\n"))
+        self.assertEqual((code, err), (2, f"factory: mcp: answer production access first: {factory.FACTORY_CMD} ops grant ... or {factory.FACTORY_CMD} ops decline --words ...\n"))
         self.assertFalse(self.file.exists())
 
     def test_a_declined_production_goes_on_with_one_line(self):

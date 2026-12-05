@@ -758,7 +758,7 @@ monitor = "/bin/isshoni"
     def test_an_old_ops_tools_line_is_named_and_grants_nothing(self):
         self.assertEqual(self.load('# c\n[ops]\ntools = ["mcp__metrics__query"]\n'), DEFAULT_SETTINGS)
         self.assertEqual(self.err, "factory: settings.toml line 3: ops.tools is no longer read: production access is recorded per "
-                                   "repository (run factory ops grant <tools> in each repository, from your own terminal), then delete this line\n")
+                                   f"repository (run {factory.FACTORY_CMD} ops grant <tools> in each repository, from your own terminal), then delete this line\n")
 
     def test_ops_tools_is_no_setting_any_more(self):
         self.path.write_text("")
@@ -1684,7 +1684,8 @@ class CiTests(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(lines[0], OFFER_FIRST)
         self.assertEqual(len(lines), 6)
-        self.assertEqual(lines[-1], "Or add any merge rule on main that requires a status check. Then run: factory ci")
+        self.assertEqual(lines[-1], f"Or add any merge rule on main that requires a status check. Then run: {factory.FACTORY_CMD} ci")
+        self.assertIn(f"  {factory.FACTORY_CMD} ci setup --check <name> ", lines[-2])
         answers = repo_answers([], [dict(DISPATCHER, name="d1")], NewTests.OK, self.NONE, NewTests.NO_PR)
         code, _, err, fake = invoke(NewTests.ARGS, answers)
         self.assertEqual(code, 2)
@@ -1789,7 +1790,7 @@ class CiTests(unittest.TestCase):
             code, _, err, fake, _ = self.ci(["setup"], {self.RUNS: (0, '{"check_runs": []}', "")})
         self.assertEqual(code, 1)
         self.assertIn("the workflow is on main (abc) but GitHub reported no check factory-ci within 0 s (is Actions enabled?): "
-                      "no rule was created; run factory ci setup again", err)
+                      f"no rule was created; run {factory.FACTORY_CMD} ci setup again", err)
         self.assertFalse(fake.ran(*self.POST))
 
     def test_a_refused_rule_prints_githubs_message_what_is_done_and_the_hint(self):
@@ -1830,7 +1831,7 @@ class NewTests(unittest.TestCase):
                 "--agents", fake.calls[-1][fake.calls[-1].index("--agents") + 1],
                 "--permission-mode", "auto", "--plugin-dir", plugin, "--strict-mcp-config",
                 "--settings", json.dumps(LEAN_SETTINGS), f"--tools={factory.LEAD_TOOLS}",
-                "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
+                "--allowedTools", "Bash(factory build *)", "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
                 "Your task slug is demo-task. Before each message to the dispatcher run `factory dispatcher`: "
                 "it prints its current session name (now d1). "
                 "Your base branch is main (remote origin). You started at 2026-11-13T22:57:57Z. "
@@ -1870,7 +1871,7 @@ class NewTests(unittest.TestCase):
         self.assertEqual(fake.calls[-1], [
             "claude", "--bg", "--worktree", "demo-task", "-n", "demo-task", "--model", "fable",
             "--agents", fake.calls[-1][fake.calls[-1].index("--agents") + 1],
-            "--permission-mode", "auto", "--plugin-dir", plugin, "--settings", json.dumps(NO_ATTRIBUTION), "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
+            "--permission-mode", "auto", "--plugin-dir", plugin, "--settings", json.dumps(NO_ATTRIBUTION), "--allowedTools", "Bash(factory build *)", "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
             "Your task slug is demo-task. Before each message to the dispatcher run `factory dispatcher`: "
                 "it prints its current session name (now d1). "
             "Your base branch is main (remote origin). You started at 2026-11-13T22:57:57Z. "

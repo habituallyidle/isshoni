@@ -35,6 +35,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+FACTORY = PLUGIN_ROOT / "bin" / "factory"
+FACTORY_CMD = shlex.quote(str(FACTORY))  # the binary as the human types it: a command given to them in their own terminal
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
 STALE_SECONDS = 7 * 24 * 3600
 NEARING_PERCENT = 75  # the share of its limit at which the status row and the dashboard mark a working task `nearing`; no one is woken by it
@@ -87,7 +89,7 @@ PROMPT_FROM = (("<agent-message", "subagent"), ("<cross-session-message", "sessi
                ("<task-notification", "notification"))
 
 COMMANDS = {}  # name -> (help, options, function), filled by @command where each command is defined
-COMMAND_ORDER = ("new", "split", "ci", "status", "clean", "state", "overrun", "commands", "ack", "close", "hook", "ops-hook", "guard-hook", "retro", "env",
+COMMAND_ORDER = ("new", "split", "ci", "status", "clean", "state", "overrun", "commands", "frames", "ack", "close", "hook", "ops-hook", "guard-hook", "retro", "env",
                  "feedback", "review", "log", "health", "watch", "ops", "mcp", "digest", "firing", "miss", "firings",
                  "pauses", "lead", "decision", "merge", "lander", "tech-lead", "build", "land", "overlap", "scratch", "rerun", "schedule",
                  "dispatcher", "settings", "wizard", "uninstall")  # `factory --help` order; a name not here follows, by name
@@ -465,7 +467,7 @@ def checked(data, where):
     for table, keys in data.items():
         if table == "ops" and isinstance(keys, dict) and "tools" in keys:
             warn(f"{where(table, 'tools')}: ops.tools is no longer read: production access is recorded per repository "
-                 "(run factory ops grant <tools> in each repository, from your own terminal), then delete this line")
+                 f"(run {FACTORY_CMD} ops grant <tools> in each repository, from your own terminal), then delete this line")
             if not (keys := {k: v for k, v in keys.items() if k != "tools"}):
                 continue
         if table in TABLES and not isinstance(keys, dict):
@@ -902,6 +904,7 @@ PUSH_DENIED = tuple(f"Bash({p} {rest})" for p in ("git push", "git -C * push") f
 LEAD_DENIED = ("Agent(factory:coder)", "Agent(factory:reviewer)", "Agent(factory:lander)", "Agent(coder)",
                "Agent(reviewer)", "Agent(general-purpose)", "Agent(claude)", *PUSH_DENIED,
                "Bash(gh pr merge*)", "Bash(gh pr review*)")
+LEAD_ALLOWED = "Bash(factory build *)"
 
 
 def agent_models(models):
@@ -1037,7 +1040,7 @@ def build_launch_argv(slug, dispatcher, brief, settings, base, remote, now, limi
         "--permission-mode", settings["lead_permission_mode"],
         "--plugin-dir", str(PLUGIN_ROOT),
         *session_flags(settings["lean_start"]), *lean, *role_mcp_flag(root, "lead"),
-        "--disallowedTools", *LEAD_DENIED,
+        "--allowedTools", LEAD_ALLOWED, "--disallowedTools", *LEAD_DENIED,
         "--append-system-prompt", with_skills(lead_rules, root, "lead"),
         prompt,
     ]
@@ -2083,7 +2086,7 @@ def start_task(repo, sessions, dispatcher, slug, brief, base_slug, critical, set
 CI_WORKFLOW = ".github/workflows/factory-ci.yml"
 CI_NAME = "factory-ci"
 CI_POLL, CI_WAIT = 5, 120  # seconds between asks, and in all, for GitHub to report the check
-CI_BY_PULL_REQUEST = f"add {CI_WORKFLOW} by pull request yourself, then run: factory ci setup --check {CI_NAME}"
+CI_BY_PULL_REQUEST = f"add {CI_WORKFLOW} by pull request yourself, then run: {FACTORY_CMD} ci setup --check {CI_NAME}"
 CI_HINTS = (("without `workflow` scope", "gh auth refresh -s workflow"),
             ("Repository rule violations", CI_BY_PULL_REQUEST),
             ("Protected branch update failed", CI_BY_PULL_REQUEST),
@@ -2157,7 +2160,7 @@ def ci_setup(repo, test, check):
         while name not in reported_checks(head):
             if time.monotonic() >= deadline:
                 raise Fail(f"the workflow is on {repo.default} ({head}) but GitHub reported no check {name} within {CI_WAIT} s "
-                           f"(is Actions enabled?): no rule was created; run factory ci setup again", code=1)
+                           f"(is Actions enabled?): no rule was created; run {FACTORY_CMD} ci setup again", code=1)
             time.sleep(CI_POLL)
     else:
         name, seen = check, reported_checks(head)
@@ -2173,7 +2176,7 @@ def ci_setup(repo, test, check):
         {"name": "factory: required check", "target": "branch", "enforcement": "active", "bypass_actors": [],
          "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}, "rules": [rule]}))
     if ci_state(repo)[0] != "required":
-        raise Fail(f"the rule requiring {name} is created but factory ci does not see it yet: run factory ci", code=1)
+        raise Fail(f"the rule requiring {name} is created but factory ci does not see it yet: run {FACTORY_CMD} ci", code=1)
     print(f"CI is in place: {repo.default} requires {name}")
     print("open pull requests get the check when the lander next brings them up to date")
     return 0
@@ -2202,10 +2205,10 @@ def cmd_ci(args):
     elif state == "none":
         print(f"{no_ci_line(repo)}\n"
               "The human sets it up with one command, in their own terminal, in this repository:\n"
-              f"  factory ci setup --test '<test command>'   one commit on {repo.default} adding {CI_WORKFLOW}, and a ruleset requiring its check {CI_NAME}\n"
-              "  factory ci setup                           the same with no test command yet (the check passes until one is added)\n"
-              "  factory ci setup --check <name>            only the ruleset, requiring a check this repository already reports\n"
-              f"Or add any merge rule on {repo.default} that requires a status check. Then run: factory ci")
+              f"  {FACTORY_CMD} ci setup --test '<test command>'   one commit on {repo.default} adding {CI_WORKFLOW}, and a ruleset requiring its check {CI_NAME}\n"
+              f"  {FACTORY_CMD} ci setup                           the same with no test command yet (the check passes until one is added)\n"
+              f"  {FACTORY_CMD} ci setup --check <name>            only the ruleset, requiring a check this repository already reports\n"
+              f"Or add any merge rule on {repo.default} that requires a status check. Then run: {FACTORY_CMD} ci")
         return 1
     return 0
 
@@ -3157,7 +3160,6 @@ def cmd_log(args):
 
 # ---- health -----------------------------------------------------------------
 
-FACTORY = PLUGIN_ROOT / "bin" / "factory"
 CRITERIA_PATH = PLUGIN_ROOT / "criteria.json"
 ROLE_PATH = PLUGIN_ROOT / "roles" / "site-manager.md"
 GUIDANCE_PATH = PLUGIN_ROOT / "roles" / "site-manager-cases.md"
@@ -4767,9 +4769,9 @@ def mcp_grant(args):
         raise Fail(f"mcp: the tools{problem}")
     tools, root = list(dict.fromkeys(args.tools)), Repo().root
     if (production := ops_access(root)) is None:
-        raise Fail("mcp: answer production access first: factory ops grant ... or factory ops decline --words ...")
+        raise Fail(f"mcp: answer production access first: {FACTORY_CMD} ops grant ... or {FACTORY_CMD} ops decline --words ...")
     if bad := next((t for t in tools if production_forbids(production, t)), None):
-        raise Fail(f"mcp: {bad} is a tool of a production server and not on the production list (factory ops access): a role never reads more of production than was granted read-only")
+        raise Fail(f"mcp: {bad} is a tool of a production server and not on the production list ({FACTORY_CMD} ops access): a role never reads more of production than was granted read-only")
     if production["state"] == "declined":
         print("production access is declined here: by this line you say none of these servers reads production")
     ops_servers(tools, root, "factory mcp grant")
@@ -7887,6 +7889,46 @@ def cmd_commands(args):
     return 0
 
 
+def frame_lines(github, commit, names):
+    """One line per frame: its raw.githubusercontent.com link when `github` is (owner, name), else `<commit>:<name>`."""
+    if not github:
+        print("frames: the remote origin is not on github.com: no links, only <commit>:<name>", file=sys.stderr)
+    return [f"https://raw.githubusercontent.com/{github[0]}/{github[1]}/{commit}/{urllib.parse.quote(n)}" if github else f"{commit}:{n}" for n in names]
+
+
+def args_frames(parser):
+    parser.add_argument("files", nargs="+", metavar="file")
+
+
+@command("frames", "push images to the side branch shots/<slug> of the task's remote, print a link per image (a tech lead runs it in the task's worktree)", args_frames)
+def cmd_frames(args):
+    """Push a commit holding only the given files to `shots/<slug>`, never forced, and print one link per file."""
+    repo = Repo()
+    path, remote = here_task(repo, "frames")["path"], repo.remote
+    ref = f"refs/heads/shots/{os.path.basename(path)}"
+    files = [os.path.abspath(f) for f in args.files]
+    names = [os.path.basename(f) for f in files]
+    for f in files:
+        if not os.path.isfile(f):
+            raise Fail(f"frames: {f} is not a regular file", 1)
+    if dup := next((n for n in names if names.count(n) > 1), None):
+        raise Fail(f"frames: two files are named {dup}", 1)
+
+    def git(*a, input=None, act=False):
+        rc, out, err = act_git(path, *a, timeout=GH_TIMEOUT) if act else run(["git", *a], cwd=path, input=input)
+        if rc != 0:
+            raise Fail(f"frames: git {a[0]} failed: {(err or out).strip()}", 1)
+        return out.strip()
+
+    blobs = [git("hash-object", "-w", f) for f in files]
+    tree = git("mktree", input="".join(f"100644 blob {b}\t{n}\n" for b, n in zip(blobs, names)))
+    parent = git("ls-remote", remote, ref, act=True).partition("\t")[0]
+    commit = git("commit-tree", tree, *(("-p", parent) if parent else ()), "-m", "Screenshots", act=True)
+    git("push", remote, f"{commit}:{ref}", act=True)
+    print("\n".join(frame_lines(remote_repo(path), commit, names)))
+    return 0
+
+
 def land_busy(repo, path):
     """Why the lead of the task at `path` may still be running, or None. Sessions that cannot be told count as busy."""
     sessions = list_sessions()
@@ -9073,6 +9115,7 @@ BUILD_BUDGET = "15.00"
 BUILD_ROLE = PLUGIN_ROOT / "roles" / "tech-lead-build.md"
 BUILD_DENIED = (*PUSH_DENIED, "Bash(git rebase*)", "Bash(git commit --amend*)", "Bash(git worktree*)",
                 "Bash(gh pr merge*)", "Bash(gh pr review*)")
+BUILD_ALLOWED = "Bash(factory frames *)"
 BUILD_OUTCOMES = ("built", "question", "stopped")
 BUILD_SCHEMA = {"type": "object", "properties": {"outcome": {"enum": list(BUILD_OUTCOMES)}, "handover": {"type": "string"},
                                                  "findings": {"type": "array", "items": {"type": "object", "required": ["id", "outcome", "note"], "properties": {
@@ -9102,7 +9145,7 @@ def build_argv(repo, slug, spec, handover, note, settings, findings=()):
     """The build's launch command, the one place another runner would plug in."""
     return ["claude", "-p", "--model", settings["models"]["tech_lead"],
             "--agents", json.dumps(agent_definitions(settings, repo.root, repo.worktree_path(slug))), "--permission-mode", settings["lead_permission_mode"],
-            "--plugin-dir", str(PLUGIN_ROOT), *worktree_flags(isolated_name(repo, repo.worktree_path(slug)), settings["lean_start"]), f"--tools={LEAD_TOOLS}", *role_mcp_flag(repo.root, "tech-lead"), "--disallowedTools", *BUILD_DENIED,
+            "--plugin-dir", str(PLUGIN_ROOT), *worktree_flags(isolated_name(repo, repo.worktree_path(slug)), settings["lean_start"]), f"--tools={LEAD_TOOLS}", *role_mcp_flag(repo.root, "tech-lead"), "--allowedTools", BUILD_ALLOWED, "--disallowedTools", *BUILD_DENIED,
             "--max-budget-usd", BUILD_BUDGET, "--output-format", "json", "--json-schema", json.dumps(BUILD_SCHEMA),
             "--append-system-prompt", with_skills(with_review_words(BUILD_ROLE), repo.root, "tech-lead", repo.worktree_path(slug)), build_prompt(repo, slug, spec, handover, note, findings)]
 
