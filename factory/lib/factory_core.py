@@ -6627,10 +6627,14 @@ def stack_rebase(p, prs):
             if seen != m["headRefOid"]:
                 return "stack", f"stack member #{m['number']}: its head in the clone is not the one checked ({m['headRefOid'][:7]} -> {seen[:7]})"
         if (done := step("gh", "stack", "rebase", "--downstack", names[-1]))[0] != 0:
+            if done[0] == 3 and len(prs) > 1:  # a conflict above the bottom must not hold the bottom back
+                return stack_rebase(p, prs[:1])
             return "stack", f"gh stack rebase failed{' (conflict)' if done[0] == 3 else ''}, {tail(done)}; nothing pushed"
         new = [step("git", "rev-parse", f"refs/heads/{name}")[1].strip() for name in names]
         for i, m in enumerate(prs):
             if diff_changed(clone, repo.default, old, new, i):
+                if i > 0:
+                    return stack_rebase(p, prs[:1])
                 return "stack", f"stack member #{m['number']}: its diff changed in the rebase; nothing pushed"
         for m, name in zip(prs, names):
             out = step("git", "ls-remote", "origin", f"refs/heads/{name}")[1]

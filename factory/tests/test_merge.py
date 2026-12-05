@@ -1377,11 +1377,11 @@ class StackMergeTests(World):
                       self.kinds[0][1])
         self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (1, 0))
 
-    def test_a_diff_that_changed_in_the_rebase_stops_before_the_push(self):
+    def test_a_diff_that_changed_in_the_bottom_stops_before_the_push(self):
         same, other = (0, "p1 c1\n", ""), (0, "p2 c2\n", "")
-        code, out, _ = self.rebased(extra={("git", "patch-id"): [same, same, same, other, same]})
-        self.assertEqual(self.kinds, [("stack", "stack member #2: its diff changed in the rebase; nothing pushed")])
-        self.assertEqual((self.count("git", "ls-remote"), self.count("gh", "stack", "push")), (0, 0))
+        code, out, _ = self.rebased(extra={("git", "patch-id"): [same, other]})
+        self.assertEqual(self.kinds, [("stack", "stack member #1: its diff changed in the rebase; nothing pushed")])
+        self.assertEqual((self.count("gh", "stack", "rebase"), self.count("git", "ls-remote"), self.count("gh", "stack", "push")), (1, 0, 0))
 
     def test_a_clone_whose_member_head_differs_from_the_checked_one_stops_before_the_rebase(self):
         self.rebased(extra={("git", "rev-parse", "refs/remotes/origin/worktree-t2"): (0, "other-2\n", "")})
@@ -1427,11 +1427,31 @@ class StackMergeTests(World):
                 self.assertEqual(self.kinds[0][0], "stack")
                 self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (0, 0))
 
-    def test_a_conflict_in_the_rebase_is_kind_stack_and_pushes_nothing(self):
+    def test_a_conflict_above_the_bottom_rebases_the_bottom_alone_in_a_fresh_clone(self):
+        self.rebased(extra={("gh", "stack", "rebase", "--downstack", "worktree-t3"): (3, "", "CONFLICT in a.txt\n")})
+        self.assertEqual([self.count("gh", "stack", "rebase", "--downstack", n) for n in ("worktree-t3", "worktree-t1")], [1, 1])
+        self.assertEqual((self.count("git", "clone"), self.count("gh", "stack", "push")), (2, 1))
+        self.assertEqual(self.kinds[0][0], "pending")
+        self.assertEqual([(r["pr"], r["new"]) for r in self.queued() if r["step"] == "rebased"], [(1, "new-1")])
+
+    def test_a_conflict_in_the_bottom_too_stops_stack_after_one_retry(self):
         self.rebased(extra={("gh", "stack", "rebase"): (3, "", "CONFLICT in a.txt\n")})
         self.assertEqual(self.kinds[0][0], "stack")
         self.assertIn("gh stack rebase failed (conflict), exit 3: CONFLICT in a.txt; nothing pushed", self.kinds[0][1])
-        self.assertEqual(self.count("gh", "stack", "push"), 0)
+        self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (2, 0))
+
+    def test_a_failure_that_is_no_conflict_stops_without_a_retry(self):
+        self.rebased(extra={("gh", "stack", "rebase"): (1, "", "boom\n")})
+        self.assertEqual(self.kinds[0][0], "stack")
+        self.assertIn("gh stack rebase failed, exit 1: boom; nothing pushed", self.kinds[0][1])
+        self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (1, 0))
+
+    def test_a_diff_that_changed_in_an_upper_member_rebases_the_bottom_alone(self):
+        same, other = (0, "p1 c1\n", ""), (0, "p2 c2\n", "")
+        self.rebased(extra={("git", "patch-id"): [same, same, same, other, same]})
+        self.assertEqual((self.count("gh", "stack", "rebase"), self.count("git", "clone"), self.count("gh", "stack", "push")), (2, 2, 1))
+        self.assertEqual(self.kinds[0][0], "pending")
+        self.assertEqual([r["pr"] for r in self.queued() if r["step"] == "rebased"], [1])
 
     def test_the_gh_stack_commands_get_the_identity_environment_and_a_closed_stdin(self):
         with mock.patch.object(factory, "identity_exports", lambda: ({"GH_TOKEN": "tok"}, None)):
