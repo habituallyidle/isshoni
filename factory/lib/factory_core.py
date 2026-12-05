@@ -904,6 +904,7 @@ PUSH_DENIED = tuple(f"Bash({p} {rest})" for p in ("git push", "git -C * push") f
 LEAD_DENIED = ("Agent(factory:coder)", "Agent(factory:reviewer)", "Agent(factory:lander)", "Agent(coder)",
                "Agent(reviewer)", "Agent(general-purpose)", "Agent(claude)", *PUSH_DENIED,
                "Bash(gh pr merge*)", "Bash(gh pr review*)")
+LEAD_ALLOWED = "Bash(factory build *)"
 
 
 def agent_models(models):
@@ -1039,7 +1040,7 @@ def build_launch_argv(slug, dispatcher, brief, settings, base, remote, now, limi
         "--permission-mode", settings["lead_permission_mode"],
         "--plugin-dir", str(PLUGIN_ROOT),
         *session_flags(settings["lean_start"]), *lean, *role_mcp_flag(root, "lead"),
-        "--disallowedTools", *LEAD_DENIED,
+        "--allowedTools", LEAD_ALLOWED, "--disallowedTools", *LEAD_DENIED,
         "--append-system-prompt", with_skills(lead_rules, root, "lead"),
         prompt,
     ]
@@ -7923,7 +7924,7 @@ def args_frames(parser):
     parser.add_argument("files", nargs="+", metavar="file")
 
 
-@command("frames", "push images to the side branch shots/<slug> of the task's remote, print a link per image (a lead runs it in its worktree)", args_frames)
+@command("frames", "push images to the side branch shots/<slug> of the task's remote, print a link per image (a tech lead runs it in the task's worktree)", args_frames)
 def cmd_frames(args):
     """Push a commit holding only the given files to `shots/<slug>`, never forced, and print one link per file."""
     repo = Repo()
@@ -9126,6 +9127,7 @@ BUILD_BUDGET = "15.00"
 BUILD_ROLE = PLUGIN_ROOT / "roles" / "tech-lead-build.md"
 BUILD_DENIED = (*PUSH_DENIED, "Bash(git rebase*)", "Bash(git commit --amend*)", "Bash(git worktree*)",
                 "Bash(gh pr merge*)", "Bash(gh pr review*)")
+BUILD_ALLOWED = "Bash(factory frames *)"
 BUILD_OUTCOMES = ("built", "question", "stopped")
 BUILD_SCHEMA = {"type": "object", "properties": {"outcome": {"enum": list(BUILD_OUTCOMES)}, "handover": {"type": "string"},
                                                  "findings": {"type": "array", "items": {"type": "object", "required": ["id", "outcome", "note"], "properties": {
@@ -9155,7 +9157,7 @@ def build_argv(repo, slug, spec, handover, note, settings, findings=()):
     """The build's launch command, the one place another runner would plug in."""
     return ["claude", "-p", "--model", settings["models"]["tech_lead"],
             "--agents", json.dumps(agent_definitions(settings, repo.root, repo.worktree_path(slug))), "--permission-mode", settings["lead_permission_mode"],
-            "--plugin-dir", str(PLUGIN_ROOT), *worktree_flags(isolated_name(repo, repo.worktree_path(slug)), settings["lean_start"]), f"--tools={LEAD_TOOLS}", *role_mcp_flag(repo.root, "tech-lead"), "--disallowedTools", *BUILD_DENIED,
+            "--plugin-dir", str(PLUGIN_ROOT), *worktree_flags(isolated_name(repo, repo.worktree_path(slug)), settings["lean_start"]), f"--tools={LEAD_TOOLS}", *role_mcp_flag(repo.root, "tech-lead"), "--allowedTools", BUILD_ALLOWED, "--disallowedTools", *BUILD_DENIED,
             "--max-budget-usd", BUILD_BUDGET, "--output-format", "json", "--json-schema", json.dumps(BUILD_SCHEMA),
             "--append-system-prompt", with_skills(with_review_words(BUILD_ROLE), repo.root, "tech-lead", repo.worktree_path(slug)), build_prompt(repo, slug, spec, handover, note, findings)]
 

@@ -1831,7 +1831,7 @@ class NewTests(unittest.TestCase):
                 "--agents", fake.calls[-1][fake.calls[-1].index("--agents") + 1],
                 "--permission-mode", "auto", "--plugin-dir", plugin, "--strict-mcp-config",
                 "--settings", json.dumps(LEAN_SETTINGS), f"--tools={factory.LEAD_TOOLS}",
-                "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
+                "--allowedTools", "Bash(factory build *)", "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
                 "Your task slug is demo-task. Before each message to the dispatcher run `factory dispatcher`: "
                 "it prints its current session name (now d1). "
                 "Your base branch is main (remote origin). You started at 2026-11-13T22:57:57Z. "
@@ -1871,7 +1871,7 @@ class NewTests(unittest.TestCase):
         self.assertEqual(fake.calls[-1], [
             "claude", "--bg", "--worktree", "demo-task", "-n", "demo-task", "--model", "fable",
             "--agents", fake.calls[-1][fake.calls[-1].index("--agents") + 1],
-            "--permission-mode", "auto", "--plugin-dir", plugin, "--settings", json.dumps(NO_ATTRIBUTION), "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
+            "--permission-mode", "auto", "--plugin-dir", plugin, "--settings", json.dumps(NO_ATTRIBUTION), "--allowedTools", "Bash(factory build *)", "--disallowedTools", *self.DENIED, "--append-system-prompt", lead,
             "Your task slug is demo-task. Before each message to the dispatcher run `factory dispatcher`: "
                 "it prints its current session name (now d1). "
             "Your base branch is main (remote origin). You started at 2026-11-13T22:57:57Z. "
