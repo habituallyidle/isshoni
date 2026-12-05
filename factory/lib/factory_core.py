@@ -6476,15 +6476,15 @@ def member_stop(p, m, below, perm, checks=True):
 
 
 def stack_gate(p, pr, prs, permission, checks=True):
-    """((kind, reason) of the first member of `prs` (bottom to top) that stops the stack, else None; the approval times).
-    A member the human's word did not name needs GitHub's own approval. The reason of a member other than `pr`
-    names it, so that nobody blames `pr`'s task for it. `checks` as `member_stop` takes it."""
+    """((kind, reason) of the first member of `prs` (bottom to top) that fails the gate, else None; the approval times of
+    the members before it). A member the human's word did not name needs GitHub's own approval. `checks` as `member_stop`
+    takes it."""
     times = []
     for i, m in enumerate(prs):
         perm = permission if permission is not None or m["number"] == pr["number"] else {}
         stop, approved_at = member_stop(p, m, prs[i - 1] if i else None, perm, checks)
         if stop:
-            return (stop if m["number"] == pr["number"] else (stop[0], f"stack member #{m['number']}: {stop[1]}")), times
+            return stop, times
         times.append(approved_at)
     return None, times
 
@@ -6495,32 +6495,33 @@ def stack_done(p, prs):
 
 
 def stack_merge(p, pr, numbers, dry, permission):
-    """`merge_one` for the bottom `pr` of an open GitHub stack with open members `numbers`: all of it merges with one
-    call on the top, or none of it. Never the kinds `behind` and `conflict`, which send a task's worktree to update."""
+    """`merge_one` for the bottom `pr` of an open GitHub stack with open members `numbers`: the longest prefix, from the
+    bottom, of members that pass the gate and each sit on top of the one below merges with one call on its top. The
+    members above it wait for their own turn. Never the kinds `behind` and `conflict`, which send a task's worktree to update."""
     repo = p["repo"]
     try:
         prs = [p["gh"](dict, "pr", "view", str(m), "--json", PR_FIELDS) for m in numbers]
     except NotEvaluated as e:
         return "pending", str(e)
     stop, times = stack_gate(p, pr, prs, permission)
-    if stop:
-        if not dry and stop[0] == "ci" and re.match(rf"(stack member #\d+: )?{NO_CHECKS}", stop[1]) and fetched(p, prs[0]) \
+    if not times:
+        if not dry and stop[0] == "ci" and re.match(NO_CHECKS, stop[1]) and fetched(p, prs[0]) \
                 and repo.git("merge-base", "--is-ancestor", f"{repo.remote}/{repo.default}", prs[0]["headRefOid"])[0] == 1 \
-                and not stack_gate(p, pr, prs, permission, checks=False)[0]:
-            return stack_rebase(p, prs, "behind")  # the rebase starts the checks nobody started
+                and (started := stack_gate(p, pr, prs, permission, checks=False)[1]):
+            return stack_rebase(p, prs[:len(started)])  # the rebase starts the checks nobody started
         return stop
     if not fetched(p, prs[0]):
         return "pending", f"git fetch {repo.remote} failed: cannot tell whether its stack is on top of {repo.default}"
-    above = [repo.git("merge-base", "--is-ancestor", below["headRefOid"], m["headRefOid"])[0] for below, m in zip(prs, prs[1:])]
-    behind = repo.git("merge-base", "--is-ancestor", f"{repo.remote}/{repo.default}", prs[0]["headRefOid"])[0]
-    if any(rc not in (0, 1) for rc in [behind, *above]):
-        return "pending", "cannot tell whether its stack is linear: git merge-base failed"
-    loose = next((f"#{m['number']} is not on top of #{below['number']}" for rc, below, m in zip(above, prs, prs[1:]) if rc), None)
+    land = 1
+    while land < len(times) and repo.git("merge-base", "--is-ancestor", prs[land - 1]["headRefOid"], prs[land]["headRefOid"])[0] == 0:
+        land += 1
+    land, times = prs[:land], times[:land]
     if dry:
-        return ("stack", f"its stack would be rebased first: {loose}") if loose else stack_done(p, prs)
-    if loose:
-        return stack_rebase(p, prs, loose)
-    return stack_call(p, prs, times, behind == 1) or stack_done(p, prs)
+        return stack_done(p, land)
+    behind = repo.git("merge-base", "--is-ancestor", f"{repo.remote}/{repo.default}", prs[0]["headRefOid"])[0]
+    if behind not in (0, 1):
+        return "pending", f"cannot tell whether its stack is on top of {repo.default}: git merge-base failed"
+    return stack_call(p, land, times, behind == 1) or stack_done(p, land)
 
 
 def api_reply(out, err):
@@ -6567,7 +6568,7 @@ def stack_call(p, prs, times, behind):
             return None
         if answer.get("status") == "failed":
             if behind:
-                return stack_rebase(p, prs, "behind")
+                return stack_rebase(p, prs)
             return "merge", f"merge-async on #{top['number']} failed: {(answer.get('details') or {}).get('message')}"
     return "pending", f"merge-async on #{top['number']} was accepted and has not finished ({uuid})"
 
@@ -6591,9 +6592,10 @@ def diff_changed(clone, default, old, new, i):
     return before is None or before != after
 
 
-def stack_rebase(p, prs, why):
-    """Rebase and force-push the members `prs` onto the default branch in a clone of the script's own, with `gh stack`:
-    always a stop (`pending` when it pushed). Nothing is pushed when a head moved or a diff changed."""
+def stack_rebase(p, prs):
+    """Rebase and force-push the members `prs`, a prefix of their stack (bottom first), onto the default branch in a clone
+    of the script's own, with `gh stack`: always a stop (`pending` when it pushed). The members above stay untouched.
+    Nothing is pushed when a head moved or a diff changed."""
     repo = p["repo"]
     exports, error = identity_exports()
     if error:
@@ -6617,13 +6619,13 @@ def stack_rebase(p, prs, why):
             seen = [b["name"] for b in json.loads(out)["branches"]] if rc == 0 else None
         except (ValueError, LookupError, TypeError):
             seen = None
-        if seen != names:
+        if (seen or [])[:len(names)] != names:
             return "stack", f"gh stack view does not show the stack of the pull requests: {seen} instead of {names}"
         for m, name in zip(prs, names):
             seen = step("git", "rev-parse", f"refs/remotes/origin/{name}")[1].strip()
             if seen != m["headRefOid"]:
                 return "stack", f"stack member #{m['number']}: its head in the clone is not the one checked ({m['headRefOid'][:7]} -> {seen[:7]})"
-        if (done := step("gh", "stack", "rebase"))[0] != 0:
+        if (done := step("gh", "stack", "rebase", "--downstack", names[-1]))[0] != 0:
             return "stack", f"gh stack rebase failed{' (conflict)' if done[0] == 3 else ''}, {tail(done)}; nothing pushed"
         new = [step("git", "rev-parse", f"refs/heads/{name}")[1].strip() for name in names]
         for i, m in enumerate(prs):
@@ -6641,7 +6643,7 @@ def stack_rebase(p, prs, why):
     for m in prs:
         if (row := task_of(p, m)) and row["phase"] == "review":
             level(repo, row)
-    return "pending", f"its stack was rebased onto {repo.default} in this pass ({why}): it merges on a later pass, on green heads"
+    return "pending", f"its stack was rebased onto {repo.default} in this pass (behind): it merges on a later pass, on green heads"
 
 
 def run_clean():
