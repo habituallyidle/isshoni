@@ -364,6 +364,12 @@ class MergeInOrderTests(Loop):
         self.assertEqual(self.queued("sent-back"), [])
         self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "handed-over")
 
+    def test_a_red_pull_request_in_no_queue_that_also_conflicts_is_sent_back_as_a_conflict_with_its_checks_unread(self):
+        self.sim.add(1, approved=False, behind=False, checks=[RED], conflicts=["a.txt"])
+        code, out, _ = self.go("lander")
+        self.assertIn("#1 stopped conflict: conflicts with main in a.txt (told lead)\n", out)
+        self.assertEqual((self.reruns, self.sim.events("undo"), self.sim.events("checks")), ([], [("undo", 1)], []))
+
     def test_a_handed_over_pull_request_whose_only_approval_was_given_on_a_draft_is_sent_back_when_it_conflicts(self):
         self.sim.add(1, drafted=True, conflicts=["a.txt"])  # approved at a time the events say draft, ready since
         code, out, _ = self.go("lander")
@@ -380,12 +386,12 @@ class MergeInOrderTests(Loop):
 
     def test_a_pull_request_that_only_shares_the_branch_of_the_recorded_one_is_not_queued_nor_updated(self):
         code, out, _ = self.namesake_of_t1()
-        self.assertEqual((code, self.sim.events("push", "merge"), self.sim.merged), (0, [], []))
+        self.assertEqual((code, [e for e in self.sim.log if e[0] != "checks"], self.sim.merged), (0, [], []))
         self.assertNotIn("#2", out)
 
     def test_a_conflicting_pull_request_that_only_shares_the_branch_is_not_sent_back(self):
         self.namesake_of_t1(approved=False, conflicts=["a.txt"])
-        self.assertEqual((self.sim.events("push", "merge", "undo"), self.sim.lines, self.claude_runs()), ([], [], []))
+        self.assertEqual(([e for e in self.sim.log if e[0] != "checks"], self.sim.lines, self.claude_runs()), ([], [], []))
 
     def test_a_stacked_pull_request_in_no_queue_is_not_conflict_checked(self):
         self.sim.add(1, approved=False, behind=False)
