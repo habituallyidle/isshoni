@@ -4767,9 +4767,9 @@ def mcp_grant(args):
         raise Fail(f"mcp: the tools{problem}")
     tools, root = list(dict.fromkeys(args.tools)), Repo().root
     if (production := ops_access(root)) is None:
-        raise Fail("mcp: answer production access first: factory ops grant ... or factory ops decline --words ...")
+        raise Fail(f"mcp: answer production access first: {FACTORY_CMD} ops grant ... or {FACTORY_CMD} ops decline --words ...")
     if bad := next((t for t in tools if production_forbids(production, t)), None):
-        raise Fail(f"mcp: {bad} is a tool of a production server and not on the production list (factory ops access): a role never reads more of production than was granted read-only")
+        raise Fail(f"mcp: {bad} is a tool of a production server and not on the production list ({FACTORY_CMD} ops access): a role never reads more of production than was granted read-only")
     if production["state"] == "declined":
         print("production access is declined here: by this line you say none of these servers reads production")
     ops_servers(tools, root, "factory mcp grant")
@@ -7914,6 +7914,8 @@ def cmd_commands(args):
 def frame_lines(url, commit, names):
     """One line per frame: its raw.githubusercontent.com link when `url` is a GitHub remote, else `<commit>:<name>`."""
     m = GITHUB_REMOTE_RE.fullmatch(url.strip())
+    if not m:
+        print(f"frames: {url.strip()} is not on github.com: no links, only <commit>:<name>", file=sys.stderr)
     return [f"https://raw.githubusercontent.com/{m[1]}/{m[2]}/{commit}/{urllib.parse.quote(n)}" if m else f"{commit}:{n}" for n in names]
 
 
@@ -7946,10 +7948,7 @@ def cmd_frames(args):
     parent = git("ls-remote", remote, ref, act=True).partition("\t")[0]
     commit = git("commit-tree", tree, *(("-p", parent) if parent else ()), "-m", "Screenshots", act=True)
     git("push", remote, f"{commit}:{ref}", act=True)
-    url = git("remote", "get-url", remote)
-    if not GITHUB_REMOTE_RE.fullmatch(url):
-        print(f"frames: {remote} is not on github.com: no links, only <commit>:<name>", file=sys.stderr)
-    print("\n".join(frame_lines(url, commit, names)))
+    print("\n".join(frame_lines(git("remote", "get-url", remote), commit, names)))
     return 0
 
 
