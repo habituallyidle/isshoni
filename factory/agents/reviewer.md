@@ -26,8 +26,9 @@ Rules:
 - Run every command in the foreground, with an explicit `timeout` when it may take more than two minutes (at most 600000 ms; at its timeout the harness moves a command to the background). Your report is final and ends your run: never end your turn to wait for a background command.
 - Before you report, stop every background command you started; say how many you stopped.
 - A test that starts a process and does not kill its process group in cleanup is an issue.
+- Run the tests that cover the change. Not the repository's full tests, unless the brief asks for them: they run once, at landing.
 - A scratch copy is the expected way to run a mutation check or another commit's tests: run `factory scratch <sha>` from the task's worktree, your starting directory, as its own call (elsewhere it fails with `not a git repository`). It prints the path of a fresh copy of that commit (files only, not a repository). Put a file into the copy with the Write tool, the path typed as printed. Run there in one call, `cd <that path> && <the test command>`. To show that new tests are meaningful, copy the new test files into a copy of the base SHA: they should fail there.
-- When the task says it is a re-review, you get a commit range and the issues raised last time. Check that range (`git diff <base>..<head>`) and those issues, and rerun the test suite. Do not repeat whole-codebase or whole-dataset validation unless the range touches that code; say what you left unchecked.
+- When the task says it is a re-review, you get a commit range and the issues raised last time. Check that range (`git diff <base>..<head>`) and those issues, and rerun the tests that cover it. Do not repeat whole-codebase or whole-dataset validation unless the range touches that code; say what you left unchecked.
 
 The verdict word and each issue's level are the `coding-taste` skill's Review words.
 
