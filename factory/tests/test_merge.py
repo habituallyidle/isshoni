@@ -394,10 +394,10 @@ PERMISSIONS = {"andrei": "admin", "dev": "write", "other": "write", "octocat": "
 
 
 class ApprovalTests(unittest.TestCase):
-    def approval(self, *comments, reviews=(), draft=False, asked=None, pages=None, permissions=None):
+    def approval(self, *comments, reviews=(), asked=None, pages=None, permissions=None):
         pages = pages or {"comments": [list(comments)], "reviews": [list(reviews)]}
         p = {"gh": approval_gh(pages, permissions or PERMISSIONS, asked), "lgtm_from_author": True}
-        return factory.approval(p, pr(1, draft=draft), {})
+        return factory.approval(p, pr(1), {})
 
     def test_body_variants(self):
         cases = {"lgtm": True, " LGTM\n": True, "Lgtm": True, "lgtm!": False, "lgtm, thanks": False,
@@ -449,13 +449,12 @@ class ApprovalTests(unittest.TestCase):
     def test_a_dismissal_withdraws_an_approving_review(self):
         self.assertEqual(self.approval(reviews=[review(at=NOW - 300), review("DISMISSED", at=NOW - 200)])[0][0], "unapproved")
 
-    def test_an_approval_given_while_a_draft_counts_whenever_the_pull_request_was_marked_ready(self):
-        """No events page is served: `approval` reads none, so when a pull request was a draft plays no part."""
-        shapes = {"marked ready 20 minutes after": 1200, "marked ready 4 minutes after": 240, "sent back to draft, ready a week later": 604800}
-        for label, age in shapes.items():
-            for kind, kw in {"review": dict(reviews=[review(at=NOW - age)]), "lgtm": dict(comments=[comment(at=NOW - age)])}.items():
-                with self.subTest(label, kind=kind):
-                    self.assertEqual(self.approval(*kw.get("comments", ()), reviews=kw.get("reviews", ())), (None, iso(NOW - age)))
+    def test_an_approval_given_while_a_draft_counts_without_reading_when_it_was_marked_ready(self):
+        for kind, kw in {"review": dict(reviews=[review(at=NOW - 1200)]), "lgtm": dict(comments=[comment(at=NOW - 1200)])}.items():
+            with self.subTest(kind=kind):
+                asked = []
+                self.assertEqual(self.approval(*kw.get("comments", ()), reviews=kw.get("reviews", ()), asked=asked), (None, iso(NOW - 1200)))
+                self.assertFalse([a for a in asked if any("/events" in str(x) for x in a)], asked)
 
     def test_a_request_for_changes_after_an_approval_given_on_a_draft_withdraws_it(self):
         stop, _ = self.approval(reviews=[review(at=NOW - 300), review("CHANGES_REQUESTED", at=NOW - 100)])
