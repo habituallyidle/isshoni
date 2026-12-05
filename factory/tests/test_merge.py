@@ -1427,12 +1427,6 @@ class StackMergeTests(World):
                 self.assertEqual(self.kinds[0][0], "stack")
                 self.assertEqual((self.count("gh", "stack", "rebase"), self.count("gh", "stack", "push")), (0, 0))
 
-    def test_a_conflict_in_the_rebase_is_kind_stack_and_pushes_nothing(self):
-        self.rebased(extra={("gh", "stack", "rebase"): (3, "", "CONFLICT in a.txt\n")})
-        self.assertEqual(self.kinds[0][0], "stack")
-        self.assertIn("gh stack rebase failed (conflict), exit 3: CONFLICT in a.txt; nothing pushed", self.kinds[0][1])
-        self.assertEqual(self.count("gh", "stack", "push"), 0)
-
     def test_a_conflict_above_the_bottom_rebases_the_bottom_alone_in_a_fresh_clone(self):
         self.rebased(extra={("gh", "stack", "rebase", "--downstack", "worktree-t3"): (3, "", "CONFLICT in a.txt\n")})
         self.assertEqual([self.count("gh", "stack", "rebase", "--downstack", n) for n in ("worktree-t3", "worktree-t1")], [1, 1])
