@@ -376,6 +376,17 @@ class MergeInOrderTests(Loop):
         self.assertIn("#1 stopped conflict: conflicts with main in a.txt (told lead)\n", out)
         self.assertEqual(self.sim.events("undo"), [("undo", 1)])
 
+    def test_a_fork_pull_request_on_the_branch_of_a_handed_over_task_is_neither_read_nor_sent_back(self):
+        for label, kw in {"red": dict(checks=[RED]), "conflicting": dict(conflicts=["a.txt"])}.items():
+            with self.subTest(label):
+                self.setUp()
+                self.sim.add(1, approved=False, behind=False, **kw)
+                listed = self.sim.listed
+                self.sim.listed = lambda n: {**listed(n), "isCrossRepository": True}
+                code, out, _ = self.go("lander")
+                self.assertEqual((code, self.stopped(out), self.sim.events("checks", "undo"), self.records("queue")), (0, [], [], []))
+                self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "handed-over")
+
     def namesake_of_t1(self, **kw):
         """Pull request #2 shares the head branch of t1, whose recorded pull request is #1 (the sim lists #1 as it is)."""
         self.sim.add(1, approved=False)
