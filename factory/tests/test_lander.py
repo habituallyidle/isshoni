@@ -613,6 +613,39 @@ class LineTests(Loop):
         self.go("lander", at=NOW)
         self.assertEqual((self.sent_back(), len(self.waits())), (["t2"], 1))
 
+    def test_a_front_a_pause_waits_on_is_skipped_and_stays_in_line_while_the_next_is_sent_back(self):
+        self.handed(1, 2, 3)
+        self.seed("tasks", [{"repo": ROOT, "slug": "t1", "state": "blocked", "paused": True, "waits_on": ["t2"], "ts": iso(NOW - 60)}])
+        self.sim.add(1, approved=False, conflicts=["a.txt"])
+        self.sim.add(2, conflicts=["a.txt"])  # landing when the pass starts, conflicting in it
+        self.sim.add(3, approved=False, conflicts=["a.txt"])
+        self.go("lander", at=NOW, extra={("git", "merge-base", "--is-ancestor"): (1, "", "")})  # no task is merged
+        self.assertEqual(self.sent_back(), ["t3"])
+        self.assertEqual(self.lander_json()["stopped"]["2"]["kind"], "in-line")
+
+    def test_a_front_whose_pause_decision_waits_on_a_task_that_conflicts_too_is_sent_back_and_the_waited_one_stays_in_line(self):
+        self.handed(1, 2)
+        ts = iso(NOW - 30)
+        self.seed("firings", [{"ts": ts, "repo": ROOT, "id": "f1", "criterion": "churning", "escalate": "judgment", "slug": "t1",
+                               "subject": "#1", "detail": "d"},
+                              {"ts": ts, "repo": ROOT, "id": "f1", "decision": "paused", "reason": "r", "by": "site-manager", "waits_on": ["t2"]}])
+        self.sim.add(1, approved=False, conflicts=["a.txt"])
+        self.sim.add(2, conflicts=["a.txt"])
+        self.go("lander", at=NOW, extra={("git", "merge-base", "--is-ancestor"): (1, "", "")})  # no task is merged
+        self.assertEqual(self.sent_back(), ["t1"])
+        self.assertIn("went back to you", self.sim.lead_lines()[0])  # not "is paused"
+        self.assertEqual(self.lander_json()["stopped"]["2"]["kind"], "in-line")
+        self.assertEqual([r for r in self.records("events") if r["event"] == "TaskPaused"], [])
+
+    def test_a_pull_request_a_pause_waits_on_is_brought_up_to_date_before_one_ahead_of_it_in_line(self):
+        self.handed(1, 3, 2)
+        self.seed("tasks", [{"repo": ROOT, "slug": "t1", "state": "blocked", "paused": True, "waits_on": ["t2", "human"], "ts": iso(NOW - 60)}])
+        self.sim.add(1, approved=False)
+        self.sim.add(2)
+        self.sim.add(3)
+        self.go("lander", at=NOW, extra={("git", "merge-base", "--is-ancestor"): (1, "", "")})  # no task is merged
+        self.assertEqual(self.sim.pushes()[:1], [2])
+
     def test_a_front_held_as_not_ours_is_skipped_and_the_next_in_line_is_sent_back(self):
         self.handed(1, 2, 3)
         factory.write_lander(SimpleNamespace(root=ROOT), {"stopped": {"1": {"head": "h1", "kind": "not-ours", "text": "held", "ts": iso(NOW)}}})
@@ -1051,7 +1084,7 @@ class WordTests(Loop):
             code, out, _ = self.go("lander", "7")
         self.assertEqual((code, out), (0, "a lander run is already going: it takes everything that is ready (#7 is now in its queue)\n"))
         self.assertEqual(self.sim.merged, [])
-        repo = SimpleNamespace(root=ROOT)
+        repo = SimpleNamespace(root=ROOT, tasks=[])
         snap = [self.sim.listed(7)]
         with mock.patch.object(factory, "read_tasks", lambda root: {"t7": {"state": "handed-over"}}), \
                 mock.patch.object(factory, "task_slug", lambda repo, pr: "t7"):
@@ -1735,6 +1768,10 @@ class ChurnTests(ScratchRepoBase):
         patcher = mock.patch.dict(os.environ, {"HOME": str(self.root.parent), "CLAUDE_CODE_SESSION_ID": "sid"})
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.listed = []  # the pull requests GitHub lists besides t1's
+        patcher = mock.patch.object(factory, "snapshot", lambda repo: [self.pr(), *self.listed])
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.task_commit("a.txt", "one\ntwo\ntask\n")
         self.main_moves("a.txt", "one\ntwo\nmain\n")
         self.trees = {"t1": self.wt}
@@ -1753,7 +1790,8 @@ class ChurnTests(ScratchRepoBase):
     def declare(self, slug, state, role="lead", **kw):
         factory.declare(self.repo, slug, role, state, **kw)
 
-    def pr(self, slug="t1", number=1, approved=False):
+    def pr(self, slug="t1", number=None, approved=False):
+        number = number or int(slug[1:])
         head = self.git("rev-parse", f"worktree-{slug}")
         return {"number": number, "headRefName": f"worktree-{slug}", "baseRefName": "main", "headRefOid": head, "url": f"u/{number}",
                 "latestReviews": [{"state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z"}] if approved else [], "comments": []}
@@ -1773,7 +1811,9 @@ class ChurnTests(ScratchRepoBase):
         self.declare("t1", "working", "lander")
         evidence = factory.churn(self.repo, "t1", self.pr())
         self.assertEqual((evidence["files"], evidence["others"], len(evidence["sent_back"])),
-                         (["a.txt"], [{"slug": "t2", "state": "working", "files": ["a.txt"]}], 1))
+                         (["a.txt"], [{"slug": "t2", "state": "working", "landing": False, "files": ["a.txt"]}], 1))
+        [other] = factory.churn(self.repo, "t1", self.pr(), {"t2"})["others"]
+        self.assertTrue(other["landing"])
 
     def test_no_evidence_without_a_conflict_or_without_an_open_task_on_the_same_files(self):
         self.declare("t1", "working", "lander")
@@ -1791,8 +1831,20 @@ class ChurnTests(ScratchRepoBase):
         factory.log("firings", {"ts": ts or factory.now(), "repo": str(self.root), "id": "f1", "decision": decision, "reason": "r",
                                 "by": "site-manager", **({"waits_on": waits} if waits else {})})
 
-    def test_a_pause_decision_holds_while_a_waited_task_is_open_and_only_since_the_last_hand_over(self):
+    def make_landing(self, slug="t2"):
+        """`slug` handed over with an approved pull request and no stop reported: it merges without a send-back."""
+        self.declare(slug, "handed-over")
+        self.listed.append(self.pr(slug, approved=True))
+
+    def stop(self, number=None, kind="conflict"):
+        """The queue's reported stop on pull request `number`; none when `number` is None."""
+        state = self.lander()
+        state["stopped"] = {str(number): {"head": "h", "kind": kind, "text": "t", "ts": factory.now()}} if number else {}
+        factory.write_lander(self.repo, state)
+
+    def test_a_pause_decision_holds_while_a_waited_task_is_landing_and_only_since_the_last_hand_over(self):
         self.decision("paused", ["t2"])
+        self.make_landing()
         self.assertEqual(factory.paused_for(self.repo, "t1"), ["t2"])
         self.land("t2")
         self.assertEqual(factory.paused_for(self.repo, "t1"), [])
@@ -1801,6 +1853,42 @@ class ChurnTests(ScratchRepoBase):
         time.sleep(1.1)
         self.declare("t1", "handed-over")
         self.assertIsNone(factory.churning_decision(self.repo, "t1"))
+
+    def test_a_waited_task_counts_only_while_it_is_landing(self):
+        self.decision("paused", ["t2"])
+        for case, state, approved, stopped, want in (("working", "working", True, None, []), ("unapproved", "handed-over", False, None, []),
+                                                     ("stopped", "handed-over", True, 2, []), ("landing", "handed-over", True, None, ["t2"])):
+            with self.subTest(case):
+                self.declare("t2", state)
+                self.listed[:] = [self.pr("t2", approved=approved)]
+                self.stop(stopped)
+                self.assertEqual(factory.paused_for(self.repo, "t1"), want)
+
+    def test_a_stop_still_inside_its_patience_does_not_make_a_task_not_landing(self):
+        self.make_landing()
+        state = self.lander()
+        state["waiting"]["2"] = {"head": "h", "kind": "ci", "since": time.time()}
+        factory.write_lander(self.repo, state)
+        self.assertEqual(factory.landing(self.repo, self.listed), {"t2"})
+
+    def test_a_pause_decision_is_not_applied_when_the_snapshot_cannot_be_read(self):
+        self.decision("paused", ["t2"])
+        self.make_landing()
+        with mock.patch.object(factory, "snapshot", side_effect=factory.NotEvaluated("gh pr list failed")):
+            self.assertEqual(factory.paused_for(self.repo, "t1"), [])
+
+    def test_a_front_is_sent_back_not_paused_when_the_task_it_waits_on_is_stopped(self):
+        self.decision("paused", ["t2"])
+        self.make_landing()
+        self.stop(2)  # t2 conflicts too: the queue reported it in the pass that sends t1 back
+        told = []
+        with mock.patch.object(factory, "tech_lead_start", lambda *a: False), mock.patch.object(factory, "tell_lead", lambda *a: told.append(a[3:5]) or "lead"), \
+                mock.patch.object(factory, "to_draft", lambda *a: None), mock.patch.object(factory, "gh_step", lambda *a: None), \
+                mock.patch.object(factory, "conflicting_files", lambda *a: ["a.txt"]):
+            factory.send_back(self.repo, "disp", self.pr(), "t1", "conflicts with main in a.txt")
+        [(who, said)] = told
+        self.assertEqual(who, "LANDER")
+        self.assertTrue(said.startswith("#1 went back to you: conflicts with main in a.txt."), said)
 
     def settle_once(self, since_ago=0):
         pr = self.pr("t1", 2)
@@ -1838,18 +1926,18 @@ class ChurnTests(ScratchRepoBase):
 
     def release(self, started=True):
         told, starts = [], []
-        with mock.patch.object(factory, "snapshot", lambda repo: [self.pr()]), \
-                mock.patch.object(factory, "tech_lead_start", lambda *a: starts.append(a) or started), \
+        with mock.patch.object(factory, "tech_lead_start", lambda *a: starts.append(a) or started), \
                 mock.patch.object(factory, "tell_lead", lambda *a: told.append(a)):
             factory.release_paused(self.repo, "disp")
         return starts, told
 
-    def test_a_pause_is_released_once_when_no_waited_task_is_open_and_not_before(self):
+    def test_a_pause_is_released_once_when_no_waited_task_is_landing_and_not_before(self):
         self.paused()
-        self.assertEqual(self.release(), ([], []))  # t2 is working
+        self.make_landing()
+        self.assertEqual(self.release(), ([], []))  # t2 is landing
         self.land("t2")
         [start], told = self.release()
-        self.assertEqual((start[3], start[4]), ("t1", "the tasks it waited for (t2) have landed: merge origin/main in once and land"))
+        self.assertEqual((start[3], start[4]), ("t1", "it no longer waits for (t2): each has landed or is stopped in the queue. Merge origin/main in once and land"))
         self.assertEqual(told, [])
         self.assertEqual(self.release(), ([], []))  # once
         self.assertIn("t1", self.lander()["prioritized"])
@@ -1860,8 +1948,34 @@ class ChurnTests(ScratchRepoBase):
         self.paused(["ghost"])
         starts, [told] = self.release(started=False)
         self.assertEqual(len(starts), 1)
-        self.assertEqual(told[3:5], ("LANDER", "the way is clear: ghost have landed. Declare factory state working, merge origin/main in once, "
-                                              "re-review what the merge changed and hand over."))
+        self.assertEqual(told[3:5], ("LANDER", "the way is clear: ghost: each has landed or is stopped in the queue. Declare factory state working, "
+                                              "merge origin/main in once, re-review what the merge changed and hand over."))
+
+    def test_a_pause_is_released_once_when_its_waited_task_is_stopped_in_the_queue(self):
+        self.paused()
+        self.make_landing()
+        self.assertEqual(self.release(), ([], []))
+        self.stop(2)
+        [start], told = self.release()
+        self.assertEqual((start[3], told), ("t1", []))
+        self.assertNotIn("have landed", start[4])
+        self.assertEqual(self.release(), ([], []))  # once
+        self.assertEqual(len(self.events("TaskPrioritized")), 1)
+
+    def test_a_pause_holds_while_any_waited_task_is_landing_and_is_released_when_the_last_merges(self):
+        self.paused(["t2", "t3"])
+        self.make_landing("t2")
+        self.make_landing("t3")
+        self.stop(2)  # t2 is stopped, t3 is landing
+        self.assertEqual(self.release(), ([], []))
+        self.land("t3")
+        self.assertEqual(len(self.release()[0]), 1)
+
+    def test_no_pause_is_released_while_the_snapshot_cannot_be_read(self):
+        self.paused(["ghost"])
+        with mock.patch.object(factory, "snapshot", side_effect=factory.NotEvaluated("gh pr list failed")):
+            self.assertEqual(self.release(), ([], []))
+        self.assertEqual(self.lander()["prioritized"], {})
 
     def test_a_leads_own_block_is_not_released(self):
         self.land("t2")
