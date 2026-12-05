@@ -6793,42 +6793,18 @@ def verdicts(p, pr, permission):
     return by_login
 
 
-def draft_events(p, pr):
-    """The `ready_for_review` and `convert_to_draft` events of `pr`, oldest first; NotEvaluated when GitHub cannot list them."""
-    return sorted((e for e in paged(p, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/events")
-                   if e.get("event") in ("ready_for_review", "convert_to_draft")), key=lambda e: e.get("created_at") or "")
-
-
-def was_draft(events, pr, when):
-    """Whether `pr` was a draft at the ISO time `when`, by its `draft_events`: the newest at or before `when` decides; with
-    none, the oldest decides the other way round (a first `ready_for_review` means it started as a draft); with no
-    event at all, its draft flag now."""
-    before = [e for e in events if (e.get("created_at") or "") <= when]
-    if before:
-        return before[-1]["event"] == "convert_to_draft"
-    return events[0]["event"] == "ready_for_review" if events else pr["isDraft"]
-
-
 def approval(p, pr, permission):
-    """(stop, approved_at): the (kind, reason) when GitHub's records hold no approval of `pr` that counts, else None; with no
-    stop, when the newest standing approval was given (its ISO time, or None when GitHub gave none). An approval counts
-    once, whatever the head: each login's newest verdict decides for it, an approving review or an `lgtm` given while the
-    pull request was a draft does not count, and only a newer `CHANGES_REQUESTED` or `DISMISSED` review withdraws it."""
+    """(stop, approved_at): the (kind, reason) when GitHub's records hold no approval of `pr` that counts, else None; with
+    no stop, when the newest standing approval was given (its ISO time, or None when GitHub gave none). An approval counts
+    once, whatever the head and whether the pull request was a draft or ready when it was given: each login's newest
+    verdict decides for it, and only a newer `CHANGES_REQUESTED` or `DISMISSED` review withdraws it."""
     try:
         by_login = verdicts(p, pr, permission)
-        events = draft_events(p, pr) if any(state == "APPROVED" for v in by_login.values() for _, state in v) else []
     except NotEvaluated as e:
         return ("pending", f"could not read its approval on GitHub: {e}"), None
-    drafted, standing = False, []
-    for verdict in by_login.values():
-        kept = [(when, state) for when, state in verdict if state != "APPROVED" or not was_draft(events, pr, when)]
-        drafted = drafted or len(kept) < len(verdict)
-        if kept and kept[-1][1] == "APPROVED":
-            standing.append(kept[-1][0])
+    standing = [verdict[-1][0] for verdict in by_login.values() if verdict[-1][1] == "APPROVED"]
     if standing:
         return None, max(standing) or None
-    if drafted:
-        return ("unapproved", "not approved on GitHub: it was approved only while it was a draft, which does not count; approve it now that it is ready"), None
     return ("unapproved", "not approved on GitHub: no approving review and no lgtm stands"), None
 
 

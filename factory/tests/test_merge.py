@@ -23,7 +23,6 @@ NO_CI = ("no check is reported on it and main requires no status check, so the f
          "merge it by hand, or add a required check to main")
 CHECKS_TO_COME = "no checks reported on its head, and main requires a status check: nothing has started them on this head"
 COMMENTS = "repos/{owner}/{repo}/issues/%d/comments"
-EVENTS = "repos/{owner}/{repo}/issues/%d/events"
 REVIEWS = "repos/{owner}/{repo}/pulls/%d/reviews"
 AUTHOR = {"login": "andrei", "is_bot": False}
 
@@ -59,11 +58,6 @@ def per(value, n):
 def comment(body="lgtm", at=NOW - 60, login="andrei", n=1, type="User"):
     return {"body": body, "created_at": iso(at), "html_url": f"https://x/pull/{n}#c{at}",
             "user": {"login": login, "type": type}}
-
-
-def event(name, at):
-    """A draft-flag event of the issue: `ready_for_review` or `convert_to_draft`."""
-    return {"event": name, "created_at": iso(at)}
 
 
 def review(state="APPROVED", at=NOW - 60, login="dev", sha=SHA, n=1, type="User"):
@@ -386,7 +380,7 @@ class DryRunTests(World):
 
 
 def approval_gh(pages, permissions, asked=None):
-    """A `p["gh"]`: `pages` {reviews|comments|events: the pages of that list}, permissions {login: permission}."""
+    """A `p["gh"]`: `pages` {reviews|comments: the pages of that list}, permissions {login: permission}."""
     def gh(kind, *args):
         if asked is not None:
             asked.append(args)
@@ -397,14 +391,13 @@ def approval_gh(pages, permissions, asked=None):
 
 
 PERMISSIONS = {"andrei": "admin", "dev": "write", "other": "write", "octocat": "read"}
-DRAFT = "approved only while it was a draft"
 
 
 class ApprovalTests(unittest.TestCase):
-    def approval(self, *comments, reviews=(), events=(), draft=False, asked=None, pages=None, permissions=None):
-        pages = pages or {"comments": [list(comments)], "reviews": [list(reviews)], "events": [list(events)]}
+    def approval(self, *comments, reviews=(), asked=None, pages=None, permissions=None):
+        pages = pages or {"comments": [list(comments)], "reviews": [list(reviews)]}
         p = {"gh": approval_gh(pages, permissions or PERMISSIONS, asked), "lgtm_from_author": True}
-        return factory.approval(p, pr(1, draft=draft), {})
+        return factory.approval(p, pr(1), {})
 
     def test_body_variants(self):
         cases = {"lgtm": True, " LGTM\n": True, "Lgtm": True, "lgtm!": False, "lgtm, thanks": False,
@@ -420,7 +413,7 @@ class ApprovalTests(unittest.TestCase):
 
     def test_the_newest_approval_wins_over_pages_and_order(self):
         pages = {"comments": [[comment(at=NOW - 10)], [comment(at=NOW - 500), comment("hello", at=NOW)]],
-                 "reviews": [[]], "events": [[]]}
+                 "reviews": [[]]}
         self.assertEqual(self.approval(pages=pages), (None, iso(NOW - 10)))
 
     def test_the_time_is_that_of_the_newest_standing_approval_of_any_login(self):
@@ -447,7 +440,6 @@ class ApprovalTests(unittest.TestCase):
         withdrawn = review("CHANGES_REQUESTED", login="dev", at=NOW - 200)
         stop, _ = self.approval(given, reviews=[withdrawn])
         self.assertEqual(stop[0], "unapproved")
-        self.assertNotIn(DRAFT, stop[1])
         self.assertEqual(self.approval(given, comment(login="dev", at=NOW - 100), reviews=[withdrawn]), (None, iso(NOW - 100)))
 
     def test_a_request_for_changes_of_another_login_does_not_withdraw(self):
@@ -457,65 +449,27 @@ class ApprovalTests(unittest.TestCase):
     def test_a_dismissal_withdraws_an_approving_review(self):
         self.assertEqual(self.approval(reviews=[review(at=NOW - 300), review("DISMISSED", at=NOW - 200)])[0][0], "unapproved")
 
-    def test_an_approving_review_or_lgtm_given_while_a_draft_is_an_unapproved_stop_that_says_so(self):
-        drafted = [event("convert_to_draft", NOW - 600)]
-        for label, kw in {"review": dict(reviews=[review(at=NOW - 300)]), "lgtm": dict(comments=[comment(at=NOW - 300)])}.items():
-            with self.subTest(label):
-                stop, at = self.approval(*kw.get("comments", ()), reviews=kw.get("reviews", ()), events=drafted)
-                self.assertEqual((stop[0], at), ("unapproved", None))
-                self.assertIn(DRAFT, stop[1])
+    def test_an_approval_given_while_a_draft_counts_without_reading_when_it_was_marked_ready(self):
+        for kind, kw in {"review": dict(reviews=[review(at=NOW - 1200)]), "lgtm": dict(comments=[comment(at=NOW - 1200)])}.items():
+            with self.subTest(kind=kind):
+                asked = []
+                self.assertEqual(self.approval(*kw.get("comments", ()), reviews=kw.get("reviews", ()), asked=asked), (None, iso(NOW - 1200)))
+                self.assertFalse([a for a in asked if any("/events" in str(x) for x in a)], asked)
 
-    def test_an_approval_given_while_ready_survives_a_later_draft_and_ready_again(self):
-        events = [event("convert_to_draft", NOW - 200), event("ready_for_review", NOW - 100)]
-        self.assertEqual(self.approval(reviews=[review(at=NOW - 300)], events=events), (None, iso(NOW - 300)))
-        self.assertEqual(self.approval(comment(at=NOW - 300), events=events), (None, iso(NOW - 300)))
-
-    def test_a_draft_time_approval_of_a_login_does_not_replace_its_ready_time_one(self):
-        events = [event("convert_to_draft", NOW - 200)]
-        got = self.approval(reviews=[review(at=NOW - 300), review(at=NOW - 100)], events=events)
-        self.assertEqual(got, (None, iso(NOW - 300)))
-
-    def test_a_draft_time_approval_does_not_withdraw_nor_hide_a_request_for_changes(self):
-        events = [event("convert_to_draft", NOW - 400)]
-        stop, _ = self.approval(reviews=[review("CHANGES_REQUESTED", at=NOW - 300), review(at=NOW - 100)], events=events)
-        self.assertEqual(stop[0], "unapproved")
-
-    def test_the_draft_state_at_a_time(self):
-        at = iso(NOW - 100)
-        ready, to_draft = event("ready_for_review", NOW - 500), event("convert_to_draft", NOW - 500)
-        later = event("convert_to_draft", NOW - 50)
-        cases = {"no event, flag draft": ([], True, True), "no event, flag ready": ([], False, False),
-                 "the first event is ready_for_review: it started as a draft": ([event("ready_for_review", NOW - 50)], False, True),
-                 "the first event is convert_to_draft: it started ready": ([later], True, False),
-                 "the newest event at or before the time decides: ready": ([to_draft, event("ready_for_review", NOW - 100)], True, False),
-                 "the newest event at or before the time decides: draft": ([ready, event("convert_to_draft", NOW - 100)], False, True),
-                 "an event after the time is not read": ([ready, later], True, False)}
-        for label, (events, flag, draft) in cases.items():
-            with self.subTest(label):
-                self.assertEqual(factory.was_draft(events, pr(1, draft=flag), at), draft)
-
-    def test_events_that_cannot_be_read_are_a_pending_stop_and_are_read_only_for_an_approval(self):
-        def gh(kind, *args):
-            if args[-1].endswith("/events"):
-                raise factory.NotEvaluated("boom")
-            return approval_gh({"comments": [[comment()]], "reviews": [[]]}, PERMISSIONS)(kind, *args)
-        stop, at = factory.approval({"gh": gh, "lgtm_from_author": True}, pr(1), {})
-        self.assertEqual((stop[0], at), ("pending", None))
-        self.assertIn("boom", stop[1])
-        stop, _ = factory.approval({"gh": lambda kind, *args: [[]] if "--slurp" in args else {}, "lgtm_from_author": True}, pr(1), {})
-        self.assertEqual(stop[0], "unapproved")
+    def test_a_request_for_changes_after_an_approval_given_on_a_draft_withdraws_it(self):
+        stop, _ = self.approval(reviews=[review(at=NOW - 300), review("CHANGES_REQUESTED", at=NOW - 100)])
+        self.assertEqual(stop, ("unapproved", "not approved on GitHub: no approving review and no lgtm stands"))
 
 
 class ApprovedTests(World):
     """`factory merge --approved`: GitHub's own records must hold a valid approval, read at that moment."""
 
-    def approved(self, prs, comments=None, *argv, events=None, reviews=None, **kw):
+    def approved(self, prs, comments=None, *argv, reviews=None, **kw):
         answers, sessions, slugs = self.world(prs, **kw)
         for p in prs:
             n = p["number"]
             answers[("gh", "api", "--paginate", "--slurp", REVIEWS % n)] = raw([(reviews or {}).get(n, [])])
             answers[("gh", "api", "--paginate", "--slurp", COMMENTS % n)] = raw([(comments or {}).get(n, [])])
-            answers[("gh", "api", "--paginate", "--slurp", EVENTS % n)] = raw([(events or {}).get(n, [])])
         for login, permission in {"andrei": "admin", "dev": "write", "reader": "read"}.items():
             answers[("gh", "api", f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission")] = raw(
                 {"permission": permission})
@@ -625,14 +579,12 @@ class ApprovedTests(World):
                 code, out, _ = self.approved([pr(1)], kw.get("comments"), reviews=kw.get("reviews"))
                 self.assertEqual((code, self.merges()), (0, ["1"]))
 
-    def test_an_approval_given_only_while_a_draft_is_not_one_and_the_line_says_so(self):
-        for label, kw in {"review": dict(reviews={1: [review()]}), "lgtm": dict(comments={1: [comment()]})}.items():
+    def test_an_approval_given_while_a_draft_merges_once_handed_over_up_to_date_and_green(self):
+        for label, kw in {"review": dict(reviews={1: [review(at=NOW - 1200)]}), "lgtm": dict(comments={1: [comment(at=NOW - 1200)]})}.items():
             with self.subTest(label):
                 self.setUp()
-                code, out, _ = self.approved([pr(1, draft=True)], kw.get("comments"), reviews=kw.get("reviews"))
-                self.assertEqual(code, 1)
-                self.assertIn(f"#1 stopped: not approved on GitHub: it was {DRAFT}", out)
-                self.assertEqual(self.gh_mutations(), [])
+                code, out, _ = self.approved([pr(1)], kw.get("comments"), reviews=kw.get("reviews"))
+                self.assertEqual((code, self.merges()), (0, ["1"]))
 
     def test_a_later_verdict_withdraws_an_approval_and_a_comment_does_not(self):
         cases = {"changes requested": ([review(at=NOW - 120), review("CHANGES_REQUESTED")], False),
@@ -740,7 +692,7 @@ class ApprovedTests(World):
         self.assertEqual(self.merges(), ["1"])
 
     def test_an_approved_draft_that_is_handed_over_up_to_date_and_green_is_marked_ready_and_merged(self):
-        code, out, _ = self.approved([pr(1, draft=True)], {1: [comment()]}, events={1: [event("convert_to_draft", NOW - 30)]})
+        code, out, _ = self.approved([pr(1, draft=True)], {1: [comment()]})
         self.assertEqual(code, 0)
         self.assertIn("#1 merged", out)
         self.assertEqual([c[:2] for c in self.gh_mutations()], [["pr", "ready"], ["pr", "merge"]])
@@ -1207,7 +1159,6 @@ class StackMergeTests(World):
             answers[("gh", "pr", "view", str(n), "--json", "headRefOid,state")] = raw({"headRefOid": p["headRefOid"], "state": "OPEN"})
             answers[("gh", "api", "--paginate", "--slurp", REVIEWS % n)] = raw([(reviews or {}).get(n, [review(n=n, sha=f"sha-{n}")])])
             answers[("gh", "api", "--paginate", "--slurp", COMMENTS % n)] = raw([[]])
-            answers[("gh", "api", "--paginate", "--slurp", EVENTS % n)] = raw([[]])
         answers.update(clone_answers())
         answers.update(extra or {})
         self.kinds = []
@@ -1410,8 +1361,7 @@ class StackMergeTests(World):
                 self.nothing_started()
 
     def test_a_draft_member_is_made_ready_before_the_call(self):
-        self.stacked("1", prs=[pr(1), pr(2, base="worktree-t1", sha="sha-2", draft=True), pr(3, base="worktree-t2", sha="sha-3")],
-                     extra={("gh", "api", "--paginate", "--slurp", EVENTS % 2): raw([[event("convert_to_draft", NOW - 30)]])})
+        self.stacked("1", prs=[pr(1), pr(2, base="worktree-t1", sha="sha-2", draft=True), pr(3, base="worktree-t2", sha="sha-3")])
         self.assertEqual(self.gh_mutations(), [["pr", "ready", "2"]])
         ready, put = (next(i for i, c in enumerate(self.fake.calls) if c[:len(p)] == list(p)) for p in (("gh", "pr", "ready"), PUT))
         self.assertLess(ready, put)
