@@ -623,6 +623,20 @@ class LineTests(Loop):
         self.assertEqual(self.sent_back(), ["t3"])
         self.assertEqual(self.lander_json()["stopped"]["2"]["kind"], "in-line")
 
+    def test_a_front_whose_pause_decision_waits_on_a_task_that_conflicts_too_is_sent_back_and_the_waited_one_stays_in_line(self):
+        self.handed(1, 2)
+        ts = iso(NOW - 30)
+        self.seed("firings", [{"ts": ts, "repo": ROOT, "id": "f1", "criterion": "churning", "escalate": "judgment", "slug": "t1",
+                               "subject": "#1", "detail": "d"},
+                              {"ts": ts, "repo": ROOT, "id": "f1", "decision": "paused", "reason": "r", "by": "site-manager", "waits_on": ["t2"]}])
+        self.sim.add(1, approved=False, conflicts=["a.txt"])
+        self.sim.add(2, conflicts=["a.txt"])
+        self.go("lander", at=NOW, extra={("git", "merge-base", "--is-ancestor"): (1, "", "")})  # no task is merged
+        self.assertEqual(self.sent_back(), ["t1"])
+        self.assertIn("went back to you", self.sim.lead_lines()[0])  # not "is paused"
+        self.assertEqual(self.lander_json()["stopped"]["2"]["kind"], "in-line")
+        self.assertEqual([r for r in self.records("events") if r["event"] == "TaskPaused"], [])
+
     def test_a_pull_request_a_pause_waits_on_is_brought_up_to_date_before_one_ahead_of_it_in_line(self):
         self.handed(1, 3, 2)
         self.seed("tasks", [{"repo": ROOT, "slug": "t1", "state": "blocked", "paused": True, "waits_on": ["t2", "human"], "ts": iso(NOW - 60)}])
