@@ -860,7 +860,7 @@ class SyncDraftTests(World):
 
     def test_a_held_pull_request_with_red_checks_stays_ready(self):
         hold = {"stopped": {"1": {"head": SHA, "kind": "not-ours", "text": "t", "ts": iso(NOW)}}}
-        for label, (lander, flips) in {"held": (hold, []), "released": ({**hold, "unblocked": {"1": {}}}, [["pr", "ready", "1", "--undo"], SENT_BACK]),
+        for label, (lander, flips) in {"held": (hold, [SENT_BACK]), "released": ({**hold, "unblocked": {"1": {}}}, [["pr", "ready", "1", "--undo"], SENT_BACK]),
                                      "held at another head": ({"stopped": {"1": {**hold["stopped"]["1"], "head": "old"}}},
                                                               [["pr", "ready", "1", "--undo"], SENT_BACK]),
                                      "not held": ({}, [["pr", "ready", "1", "--undo"], SENT_BACK])}.items():
@@ -887,7 +887,7 @@ class SyncDraftTests(World):
         factory.write_lander(SimpleNamespace(root=ROOT), hold)
         code, out, _ = self.tick([pr(1, draft=True)], checks=FAILED)
         self.assertEqual(code, 0)
-        self.assertEqual(self.flips(), [["pr", "ready", "1"]])
+        self.assertEqual(self.flips(), [["pr", "ready", "1"], SENT_BACK])  # the sync keeps it ready; the loop, which never holds an unapproved one, sends it back
         self.assertIn("#1 ready for review\n", out)
 
     def test_status_agrees_with_what_the_sync_leaves_on_github(self):

@@ -845,7 +845,7 @@ class HoldTests(Loop):
         return REAL_RERUN(repo, n, logs, word)
 
     HOLD = ("test: test_one (factory/tests/test_a.py) is outside what the branch changes and failed without it: test_two on other "
-            "at abc1234 (run 201). It stays ready and is not updated until a fix merges. The human decides: "
+            "at abc1234 (run 201). It stays ready and approved and is not updated until a fix merges. The human decides: "
             'factory rerun 1, or a fix task whose pull request body has the line "Unblocks: #1"')
 
     def second_pass(self, fix_body="Fixes the check.\nUnblocks: #1\n", **kw):
@@ -859,32 +859,16 @@ class HoldTests(Loop):
         self.sim.comments.clear()
         return self.go("lander", at=NOW + 120)
 
-    def test_a_held_pull_request_with_no_approval_has_its_checks_read_but_no_log_fetched_nor_anything_said_again(self):
-        self.sim.add(1, behind=False, approved=False, checks=[RED_RUN])
-        code, out, _ = self.go("lander")
-        self.assertIn("#1 stopped not-ours:", out)
-        self.assertEqual(self.sim.events("undo"), [])
-        read, reads = len([e for e in self.sim.log if e[0] == "checks"]), list(self.sim.log_reads)
-        self.assertGreater(read, 0)
-        self.go("lander", at=NOW + 120)
-        self.assertGreater(len([e for e in self.sim.log if e[0] == "checks"]), read)
-        self.assertEqual((self.sim.log_reads, len(self.sim.lines), len(self.sim.comments)), (reads, 1, 1))
-
-    def test_a_held_pull_request_with_no_approval_is_never_offered_for_approval_nor_flipped_while_held_and_a_green_check_ends_the_hold(self):
+    def test_a_red_pull_request_with_no_approval_that_not_ours_would_hold_is_sent_back_and_never_held_nor_offered_for_approval(self):
         self.sim.add(1, behind=False, approved=False, draft=True, checks=[RED_RUN])
-        repo = SimpleNamespace(root=ROOT, tasks=[{"path": f"{WT}/t1", "branch": "worktree-t1"}])
-        drafts = []
-        for tick in range(4):
-            self.go("watch", at=NOW + 120 * tick)
-            self.assertEqual(self.lander_json()["stopped"]["1"]["kind"], "not-ours")
-            self.assertEqual(factory.approve_items(repo, [self.sim.listed(1)]), [])
-            drafts.append(self.sim.prs[1]["draft"])
-        self.assertEqual(len(set(drafts[1:])), 1)
-        self.assertEqual((len(self.sim.lines), len(self.sim.comments), len(self.sim.log_reads)), (1, 1, 2))
-        self.sim.prs[1]["checks"] = [GREEN]
-        self.go("watch", at=NOW + 120 * 4)
-        self.assertNotIn("1", self.lander_json()["stopped"])
-        self.assertEqual([i["number"] for i in factory.approve_items(repo, [self.sim.listed(1)])], [1])
+        for tick in range(3):
+            code, out, _ = self.go("watch", at=NOW + 120 * tick)
+            written = json.loads(factory.repo_state(ROOT, "approve", "json").read_text())
+            self.assertEqual(written["items"], [])
+        self.assertEqual(self.queued("sent-back")[0]["kind"], "ci")
+        self.assertEqual({r["kind"] for r in self.lander_json()["stopped"].values()}, {"ci"})
+        self.assertEqual([c for c in self.sim.comments if "held" in c], [])
+        self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "working")
 
     def test_1_a_red_check_that_fails_without_the_branch_is_held_and_not_sent_back(self):
         self.sim.add(1, behind=False, checks=[RED_RUN])

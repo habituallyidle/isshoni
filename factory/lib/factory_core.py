@@ -8608,14 +8608,13 @@ def in_line(stops, front):
 
 
 def approve_items(repo, snap):
-    """The approve items of `snap`, oldest first: open pull requests, not draft, not held (`held_at`), whose task is handed over and
-    that carry no approval at all (`new`, since the hand-over) or whose current head has an `unapproved` stop (`unapproved`, since
-    the stop: an approval GitHub shows does not count)."""
-    declared, lander, items = read_tasks(repo.root), read_lander(repo), []
+    """The approve items of `snap`, oldest first: open pull requests, not draft, whose task is handed over and that carry no
+    approval at all (`new`, since the hand-over) or whose current head has an `unapproved` stop (`unapproved`, since the stop: an approval GitHub shows does not count)."""
+    declared, stopped, items = read_tasks(repo.root), read_lander(repo)["stopped"], []
     for pr in snap:
         slug = task_slug(repo, pr)
-        task, stop = declared.get(slug), lander["stopped"].get(str(pr["number"])) or {}
-        if pr["isDraft"] or not task or task["state"] != "handed-over" or held_at(lander, pr):
+        task, stop = declared.get(slug), stopped.get(str(pr["number"])) or {}
+        if pr["isDraft"] or not task or task["state"] != "handed-over":
             continue
         if not approved_at(pr):
             why = {"why": "new", "since": task["ts"]}
@@ -8694,9 +8693,9 @@ def held(state, stops):
     return found
 
 
-def after_red(repo, pr, stop, logs):
+def after_red(repo, pr, stop, logs, hold=True):
     """A failed-checks stop first asks `rerun_line` (once, in process): the stop becomes the polling `pending` when a re-run
-    started, else it carries the `no rerun: <why>` text after a `; `. With no re-run, a pull request not released from a hold
+    started, else it carries the `no rerun: <why>` text after a `; `. With no re-run and `hold`, a pull request not released from a hold
     that `not_ours` judges not its branch's is held: the stop is `not-ours`."""
     if stop[0] != "ci" or not stop[1].startswith("failed or cancelled checks"):
         return stop
@@ -8707,7 +8706,7 @@ def after_red(repo, pr, stop, logs):
     if started:
         log_queue(repo, pr["number"], task_slug(repo, pr), pr["headRefOid"], "rerun", text=line)
         return "pending", line
-    if str(pr["number"]) not in read_lander(repo)["unblocked"] and (hold := not_ours(repo, pr, logs)):
+    if str(pr["number"]) not in read_lander(repo)["unblocked"] and (hold := hold and not_ours(repo, pr, logs)):
         return "not-ours", hold
     return stop[0], f"{stop[1]}; {line}"
 
@@ -8757,7 +8756,7 @@ def not_ours(repo, pr, logs):
     named = ", ".join(f"{t} ({found[t][0]})" for t in found)
     elsewhere = ", ".join(f"{t} on {b} at {sha} (run {i})" for t, b, sha, i in dict.fromkeys(proof[f] for f in sorted(files)))
     return Hold(f"{', '.join(checks)}: {named} is outside what the branch changes and failed without it: {elsewhere}. It stays "
-                f"ready and is not updated until a fix merges. The human decides: factory rerun {pr['number']}, or a fix "
+                f"ready and approved and is not updated until a fix merges. The human decides: factory rerun {pr['number']}, or a fix "
                 f"task whose pull request body has the line \"Unblocks: #{pr['number']}\"",
                 tests=list(found), checks=checks, slug=task_slug(repo, pr))
 
@@ -9595,9 +9594,7 @@ def lander_pass(repo, fallback, p, snap, line, updated):
     """One full pass over `line`: (whether a pull request merged, the stops {n: (pr, kind, line)}, the numbers in flight).
     At most one pull request is brought up to date, and none while another waits for its checks; `updated` keeps the
     tip of the default branch each one was updated against. A handed-over pull request in no queue, or one stopped
-    `unapproved`, is only checked, read-only, for a conflict and, when it has none, for failed or cancelled checks: either
-    is sent back like a queued one, approved or not; pending, passing or unreadable checks stop nothing. A held one has its
-    checks read once and no log fetched: still red or unreadable keeps the hold, green or pending ends it."""
+    `unapproved`, is only checked, read-only, for a conflict, else for failed or cancelled checks: sent back like a queued one, never held."""
     stops, behind, logs, state = {}, [], {}, read_lander(repo)
     if gone := state["unblocked"].keys() - {str(pr["number"]) for pr in snap}:
         write_lander(repo, {**state, "unblocked": {n: r for n, r in state["unblocked"].items() if n not in gone}})
@@ -9625,11 +9622,10 @@ def lander_pass(repo, fallback, p, snap, line, updated):
                 and not pr["isCrossRepository"] and declared.get(task_slug(repo, pr), {}).get("state") == "handed-over" and fetched(p, pr):
             if files := conflicting_files(repo, pr):
                 stops[pr["number"]] = (pr, "conflict", f"conflicts with {repo.default} in {', '.join(files)}")
-            elif old := held_at(state, pr):
-                if still_red(p, pr["number"]):
-                    stops[pr["number"]] = (pr, "not-ours", old["text"])
-            elif red := failed_checks(p, pr["number"]):
-                stops[pr["number"]] = (pr, *after_red(repo, pr, red, logs))
+            else:
+                with contextlib.suppress(NotEvaluated):  # unreadable checks stop nothing
+                    if (red := checks_stop(p, str(pr["number"]))) and red[1].startswith("failed or cancelled checks"):
+                        stops[pr["number"]] = (pr, *after_red(repo, pr, red, logs, hold=False))
     flight, tip = held(read_lander(repo), stops), lambda: repo.git("rev-parse", f"{repo.remote}/{repo.default}")[1].strip()
     for pr, kind in behind:
         n, files = pr["number"], conflicting_files(repo, pr)
@@ -9653,15 +9649,6 @@ def lander_pass(repo, fallback, p, snap, line, updated):
     stops = in_line(stops, front_of_line(repo, snap))
     settle(repo, fallback, stops)
     return False, stops, flight
-
-
-def failed_checks(p, n):
-    """The `ci` stop of pull request `n` when its checks are failed or cancelled, else None (also when unreadable)."""
-    try:
-        stop = checks_stop(p, str(n))
-    except NotEvaluated:
-        return None
-    return stop if stop and stop[0] == "ci" and stop[1].startswith("failed or cancelled checks") else None
 
 
 def still_red(p, n):
