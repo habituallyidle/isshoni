@@ -2657,7 +2657,7 @@ def cmd_overrun(args):
 
 def args_state(parser):
     parser.add_argument("state", choices=STATES[:3])
-    parser.add_argument("--paused", action="store_true", help="with blocked and slugs: the lander's pause of a churning task, released by the script when they land")
+    parser.add_argument("--paused", action="store_true", help="with blocked and slugs: the lander's pause of a churning task, released by the script when none of them is landing")
     parser.add_argument("deliverable", nargs="?", metavar="deliverable|whom",
                         help="with handed-over: a link, or a path outside the worktree; with blocked: whom it waits on, "
                              "human (default), dispatcher or the slug of another open task")
@@ -3375,10 +3375,11 @@ def churning(p):
     def make(p):
         repo = p["repo"]
         due = [s for s, r in p["declared"].items() if r["state"] == "handed-over" and queue_send_backs(repo, s)]
-        found = {}
-        for pr in (snapshot(repo) if p.get("snap") is None else p["snap"]) if due else []:
+        found, snap = {}, (snapshot(repo) if p.get("snap") is None else p["snap"]) if due else []
+        ready = landing(repo, snap) if due else frozenset()
+        for pr in snap:
             slug = task_slug(repo, pr)
-            if slug in due and (evidence := churn(repo, slug, pr)):
+            if slug in due and (evidence := churn(repo, slug, pr, ready)):
                 found[slug] = {**evidence, "pr": pr["number"]}
         return found
     return cached(p, "churn", make)
@@ -3387,7 +3388,7 @@ def churning(p):
 def c_churning(p, _):
     return [(slug, f"#{e['pr']}", f"sent back by the queue at {', '.join(e['sent_back'])}; conflicts again in "
              f"{', '.join(e['files'])}; other open tasks change the same files: "
-             + "; ".join(f"{o['slug']} ({o['state']}) on {', '.join(o['files'])}" for o in e["others"]))
+             + "; ".join(f"{o['slug']} ({o['state']}, {'landing' if o['landing'] else 'not landing'}) on {', '.join(o['files'])}" for o in e["others"]))
             for slug, e in churning(p).items()]
 
 
@@ -6794,42 +6795,18 @@ def verdicts(p, pr, permission):
     return by_login
 
 
-def draft_events(p, pr):
-    """The `ready_for_review` and `convert_to_draft` events of `pr`, oldest first; NotEvaluated when GitHub cannot list them."""
-    return sorted((e for e in paged(p, f"repos/{{owner}}/{{repo}}/issues/{pr['number']}/events")
-                   if e.get("event") in ("ready_for_review", "convert_to_draft")), key=lambda e: e.get("created_at") or "")
-
-
-def was_draft(events, pr, when):
-    """Whether `pr` was a draft at the ISO time `when`, by its `draft_events`: the newest at or before `when` decides; with
-    none, the oldest decides the other way round (a first `ready_for_review` means it started as a draft); with no
-    event at all, its draft flag now."""
-    before = [e for e in events if (e.get("created_at") or "") <= when]
-    if before:
-        return before[-1]["event"] == "convert_to_draft"
-    return events[0]["event"] == "ready_for_review" if events else pr["isDraft"]
-
-
 def approval(p, pr, permission):
-    """(stop, approved_at): the (kind, reason) when GitHub's records hold no approval of `pr` that counts, else None; with no
-    stop, when the newest standing approval was given (its ISO time, or None when GitHub gave none). An approval counts
-    once, whatever the head: each login's newest verdict decides for it, an approving review or an `lgtm` given while the
-    pull request was a draft does not count, and only a newer `CHANGES_REQUESTED` or `DISMISSED` review withdraws it."""
+    """(stop, approved_at): the (kind, reason) when GitHub's records hold no approval of `pr` that counts, else None; with
+    no stop, when the newest standing approval was given (its ISO time, or None when GitHub gave none). An approval counts
+    once, whatever the head and whether the pull request was a draft or ready when it was given: each login's newest
+    verdict decides for it, and only a newer `CHANGES_REQUESTED` or `DISMISSED` review withdraws it."""
     try:
         by_login = verdicts(p, pr, permission)
-        events = draft_events(p, pr) if any(state == "APPROVED" for v in by_login.values() for _, state in v) else []
     except NotEvaluated as e:
         return ("pending", f"could not read its approval on GitHub: {e}"), None
-    drafted, standing = False, []
-    for verdict in by_login.values():
-        kept = [(when, state) for when, state in verdict if state != "APPROVED" or not was_draft(events, pr, when)]
-        drafted = drafted or len(kept) < len(verdict)
-        if kept and kept[-1][1] == "APPROVED":
-            standing.append(kept[-1][0])
+    standing = [verdict[-1][0] for verdict in by_login.values() if verdict[-1][1] == "APPROVED"]
     if standing:
         return None, max(standing) or None
-    if drafted:
-        return ("unapproved", "not approved on GitHub: it was approved only while it was a draft, which does not count; approve it now that it is ready"), None
     return ("unapproved", "not approved on GitHub: no approving review and no lgtm stands"), None
 
 
@@ -8617,12 +8594,12 @@ def line_order(repo, snap):
 def front_of_line(repo, snap):
     """The pull request of `snap` that the lander sends back first, or None: that of a prioritized task when it has one, else the first of
     the line (open, on the default branch, its task handed over once) that the lander is not keeping back itself: a paused
-    task's, or one held as `not-ours`."""
+    task's, one a pause waits on, or one held as `not-ours`."""
     if (first := queue_holders(repo)) and (prioritized := next((pr for pr in snap if task_slug(repo, pr) in first), None)):
         return prioritized
-    place, paused, held = first_handovers(repo), paused_rows(repo), held_prs(read_lander(repo))
+    place, paused, waited, held = first_handovers(repo), paused_rows(repo), waited_on(repo), held_prs(read_lander(repo))
     return next((pr for pr in line_order(repo, snap) if pr["baseRefName"] == repo.default and task_slug(repo, pr) in place
-                 and task_slug(repo, pr) not in paused and str(pr["number"]) not in held), None)
+                 and task_slug(repo, pr) not in paused and task_slug(repo, pr) not in waited and str(pr["number"]) not in held), None)
 
 
 def in_line(stops, front):
@@ -8666,18 +8643,30 @@ def read_approvals(root, rows):
     return {"as_of": data.get("as_of"), "items": [i for i in data.get("items") or [] if i["slug"] in handed]}
 
 
-def lander_queue(repo, snap, word):
-    """[(pr, permission)] of the pull requests of `snap` to work through, in line order: those approved on GitHub (permission
-    `{}`) and those on the human's word (`None`): every handed-over one while the window is open, and each number given.
-    A pull request whose base is the head of an open one waits for its base, silently. While a task is prioritized
-    (released from a pause, inside RELEASE_HOLD_MINUTES) only its pull request is in the line, or nothing."""
+def waited_on(repo):
+    """The slugs that some paused task waits on (`human` is no task)."""
+    return {w for row in paused_rows(repo).values() if isinstance(row.get("waits_on"), list) for w in row["waits_on"]}
+
+
+def approved_line(repo, snap, word):
+    """[(pr, permission)] of the pull requests of `snap` the queue would work through were no task prioritized, in line order
+    but those a pause waits on first: those approved on GitHub (permission `{}`) and those on the human's word (`None`):
+    every handed-over one while the window is open, and each number given. A pull request whose base is the head of an
+    open one waits for its base, silently."""
     declared, heads = read_tasks(repo.root), {pr["headRefName"] for pr in snap}
     handed = {pr["number"] for pr in snap if declared.get(task_slug(repo, pr), {}).get("state") == "handed-over"}
     spoken = {int(n) for n in word["prs"]} | (handed if word["all"] else set())
     ready = spoken | {pr["number"] for pr in candidates(repo, snap)}
+    waited = waited_on(repo)
     line = [(pr, None if pr["number"] in spoken else {}) for pr in line_order(repo, snap)
             if pr["number"] in ready and pr["baseRefName"] not in heads]
-    first = queue_holders(repo)
+    return sorted(line, key=lambda x: task_slug(repo, x[0]) not in waited)
+
+
+def lander_queue(repo, snap, word):
+    """[(pr, permission)] of `approved_line`. While a task is prioritized (released from a pause, inside
+    RELEASE_HOLD_MINUTES) only its pull request is in the line, or nothing."""
+    line, first = approved_line(repo, snap, word), queue_holders(repo)
     return [x for x in line if task_slug(repo, x[0]) in first] if first else line
 
 
@@ -9022,7 +9011,7 @@ def cmd_tech_lead(args):
 
 def tech_lead_pause(repo, settings, args, waited):
     """The site manager paused this task: it waits for `waited`, blocked, and no model runs (the pull request is a draft
-    already). The script releases it when they have landed."""
+    already). The script releases it when none of them is landing any more."""
     slug, n = args.slug, args.pr
     pr = gh_json(repo, dict, "pr", "view", str(n), "--json", "number,headRefOid")
     declare(repo, slug, "tech-lead", "blocked", waits_on=waited, paused=True)
@@ -9357,10 +9346,19 @@ def open_tasks(repo, states=OPEN):
             and repo.git("merge-base", "--is-ancestor", branch[s], f"{repo.remote}/{repo.default}")[0] != 0}
 
 
-def churn(repo, slug, pr):
+def landing(repo, snap):
+    """The slugs of the handed-over open tasks whose pull request in `snap` the queue would work through (approved on
+    GitHub or on the human's word) and that the queue has reported no stop on (`lander.json` `stopped`): they merge
+    without a send-back. A stop still inside its patience does not count."""
+    handed, stopped = open_tasks(repo, ("handed-over",)), read_lander(repo)["stopped"]
+    return {slug for pr, _ in approved_line(repo, snap, read_word(repo))
+            if (slug := task_slug(repo, pr)) in handed and str(pr["number"]) not in stopped}
+
+
+def churn(repo, slug, pr, ready=frozenset()):
     """None, or the evidence that task `slug` churns: the times the queue sent it back, the files its pull request `pr`
-    conflicts in now, and the other open tasks whose branch changes some of them (with those files). A branch that
-    cannot be read is left out."""
+    conflicts in now, and the other open tasks whose branch changes some of them (with those files) and whether each is
+    in `ready` (`landing`). A branch that cannot be read is left out."""
     sent = queue_send_backs(repo, slug)
     if len(sent) < CHURN_SEND_BACKS or not (files := conflicting_files(repo, pr)):
         return None
@@ -9368,7 +9366,7 @@ def churn(repo, slug, pr):
     for other, state in open_tasks(repo).items():
         rc, out, _ = repo.git("diff", "--name-only", f"{repo.remote}/{repo.default}...{branch[other]}") if other != slug else (1, "", "")
         if rc == 0 and (common := sorted(set(out.split()) & set(files))):
-            others.append({"slug": other, "state": state, "files": common})
+            others.append({"slug": other, "state": state, "landing": other in ready, "files": common})
     return {"sent_back": sent, "files": files, "others": others} if others else None
 
 
@@ -9382,9 +9380,16 @@ def churning_decision(repo, slug):
 
 
 def paused_for(repo, slug):
-    """The still open tasks that the site manager's `paused` decision on `slug` (since its last hand-over) waits for."""
-    decision, live = churning_decision(repo, slug), open_tasks(repo)
-    return [w for w in decision["waits_on"] or [] if w in live] if decision and decision["decision"] == "paused" else []
+    """The landing tasks (`landing`) that the site manager's `paused` decision on `slug` (since its last hand-over) waits
+    for; none when the snapshot cannot be read."""
+    decision = churning_decision(repo, slug)
+    if not decision or decision["decision"] != "paused":
+        return []
+    try:
+        ready = landing(repo, snapshot(repo))
+    except NotEvaluated:
+        return []
+    return [w for w in decision["waits_on"] or [] if w in ready]
 
 
 def paused_rows(repo):
@@ -9472,18 +9477,24 @@ def end_priorities(repo, fallback):
 
 
 def release_paused(repo, fallback):
-    """Once per pause (a row newer than the task's last `TaskPrioritized` event) for each paused task none of whose waited tasks is open any more: it is served first (`prioritized`, the
-    `TaskPrioritized` event) and its holder is told the way is clear: a tech lead run, else its lead."""
-    live = open_tasks(repo)
+    """Once per pause (a row newer than the task's last `TaskPrioritized` event) for each paused task none of whose waited
+    tasks is landing any more (merged, gone, or stopped in the queue): it is served first (`prioritized`, the
+    `TaskPrioritized` event) and its holder is told the way is clear: a tech lead run, else its lead. Nothing is released
+    while the snapshot cannot be read."""
+    if not (rows := paused_rows(repo)):
+        return
+    try:
+        snap = snapshot(repo)
+    except NotEvaluated:
+        return
+    ready = landing(repo, snap)
     released = {e["slug"]: e["ts"] for e in repo_log("events", repo.root) or [] if e.get("event") == "TaskPrioritized"}
     held = read_lander(repo)["prioritized"]  # the second guard: an event that could not be written must not release twice
-    for slug, row in paused_rows(repo).items():
+    for slug, row in rows.items():
         waited = row["waits_on"] if isinstance(row.get("waits_on"), list) else []
-        if slug in held or row["ts"] <= released.get(slug, "") or "human" in waited or any(w in live for w in waited):  # once per pause, even after the hold expired
+        if slug in held or row["ts"] <= released.get(slug, "") or "human" in waited or any(w in ready for w in waited):  # once per pause, even after the hold expired
             continue
-        try:
-            pr = next(pr for pr in snapshot(repo) if task_slug(repo, pr) == slug)
-        except (NotEvaluated, StopIteration):
+        if not (pr := next((pr for pr in snap if task_slug(repo, pr) == slug), None)):
             continue
         state = read_lander(repo)
         state["prioritized"][slug] = now()
@@ -9492,9 +9503,9 @@ def release_paused(repo, fallback):
         task_event("TaskPrioritized", repo, slug, waited=waited, paused_minutes=minutes)
         joined = ", ".join(waited)
         if not tech_lead_start(repo, fallback, pr, slug,
-                               f"the tasks it waited for ({joined}) have landed: merge {repo.remote}/{repo.default} in once and land"):
+                               f"it no longer waits for ({joined}): each has landed or is stopped in the queue. Merge {repo.remote}/{repo.default} in once and land"):
             tell_lead(repo, fallback, slug, "LANDER",
-                      f"the way is clear: {joined} have landed. Declare factory state working, merge {repo.remote}/{repo.default} in once, "
+                      f"the way is clear: {joined}: each has landed or is stopped in the queue. Declare factory state working, merge {repo.remote}/{repo.default} in once, "
                       "re-review what the merge changed and hand over.", f"factory: #{pr['number']} is clear to go")
 
 
