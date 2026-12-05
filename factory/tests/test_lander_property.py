@@ -342,7 +342,11 @@ class PropertyTests(unittest.TestCase):
 
     def test_a_request_for_changes_does_not_withdraw(self):
         real = factory.verdicts
-        self.bites("approved", verdicts=lambda *a: {login: [v for v in kept if v[1] == "APPROVED"] for login, kept in real(*a).items()})
+        events = [("handover", 1, False, False), ("handover", 2, False, False), ("red", 2), ("approve", 2, True), ("request_changes", 2), ("green", 2)]
+        with mock.patch.object(factory, "verdicts", lambda *a: {login: [v for v in kept if v[1] == "APPROVED"] for login, kept in real(*a).items()}):
+            failure = fresh(events)[1]
+        self.assertIsNotNone(failure, "the sequence did not break the withdrawing verdicts")
+        self.assertEqual(failure[0], "approved", failure[1])
 
     def test_a_red_pull_request_merges(self):
         self.bites("tip-and-green", checks_gate=lambda p, n: None)
