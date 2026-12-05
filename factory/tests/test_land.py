@@ -784,6 +784,81 @@ class LandTests(unittest.TestCase):
     def commands(self, wt, *args):
         return self.factory("commands", *args, cwd=wt)
 
+    def frames(self, wt, *files):
+        return self.factory("frames", *map(str, files), cwd=wt)
+
+    def shots(self, slug="t1"):
+        """The commit on the remote's shots/<slug>, or None."""
+        p = subprocess.run(["git", "rev-parse", "--verify", "-q", f"shots/{slug}"], cwd=self.remote, capture_output=True, text=True, timeout=60)
+        return p.stdout.strip() or None
+
+    def frame_files(self, *names):
+        d = Path(self.tmp.name) / "frames"
+        d.mkdir(exist_ok=True)
+        for n in names:
+            (d / n).write_text(f"content of {n}")
+        return [d / n for n in names]
+
+    def test_frames_push_only_the_files_to_the_side_branch_and_print_a_link_each(self):
+        wt = self.task("t1")
+        head, status = self.remote_head(), self.git("status", "--porcelain", cwd=wt)
+        one, two = self.frame_files("one image.png", "two.png")
+        p = self.frames(wt, two, one)
+        commit = self.shots()
+        self.assertEqual((p.returncode, p.stdout.splitlines()), (0, [f"{commit}:two.png", f"{commit}:one image.png"]))
+        self.assertIn("not on github.com", p.stderr)
+        self.assertEqual(self.git("ls-tree", "--name-only", commit, cwd=self.remote), "one image.png\ntwo.png")
+        self.assertEqual(self.git("show", f"{commit}:two.png", cwd=self.remote), "content of two.png")
+        self.assertEqual((self.git("log", "-1", "--format=%s", commit, cwd=self.remote), self.git("rev-list", "--parents", "-1", commit, cwd=self.remote)), ("Screenshots", commit))
+        self.assertEqual((self.remote_head(), self.git("status", "--porcelain", cwd=wt)), (head, status))
+
+    def test_a_second_frames_call_builds_on_the_first(self):
+        wt = self.task("t1")
+        (one,), (two,) = self.frame_files("one.png"), self.frame_files("two.png")
+        self.assertEqual(self.frames(wt, one).returncode, 0)
+        first = self.shots()
+        self.assertEqual(self.frames(wt, two).returncode, 0)
+        self.assertEqual(self.git("rev-parse", f"{self.shots()}^", cwd=self.remote), first)
+        self.assertEqual(self.git("ls-tree", "--name-only", self.shots(), cwd=self.remote), "two.png")
+
+    def test_frames_fail_visibly_when_the_remote_parent_is_not_in_the_local_store(self):
+        wt = self.task("t1")
+        (one,) = self.frame_files("one.png")
+        sha = self.git("commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "elsewhere", cwd=self.other)
+        self.git("push", "-q", "origin", f"{sha}:refs/heads/shots/t1", cwd=self.other)
+        p = self.frames(wt, one)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("commit-tree", p.stderr)
+        self.assertEqual((p.stdout, self.shots()), ("", sha))
+
+    def test_frames_refuse_bad_arguments_and_push_nothing(self):
+        wt = self.task("t1")
+        (one,) = self.frame_files("one.png")
+        d2 = Path(self.tmp.name) / "frames2"
+        d2.mkdir()
+        (d2 / "one.png").write_text("other")
+        for args, cwd, said in (((one, d2 / "missing.png"), wt, "missing.png"), ((one, d2 / "one.png"), wt, "two files are named one.png"),
+                                ((d2,), wt, str(d2)), ((one,), self.repo, "task worktree")):
+            p = self.frames(cwd, *args)
+            self.assertNotEqual(p.returncode, 0, args)
+            self.assertIn(said, p.stderr)
+            self.assertEqual((p.stdout, self.shots()), ("", None))
+
+    def test_frames_a_rejected_push_fails_with_gits_error_and_no_link(self):
+        wt = self.task("t1")
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'no shots here' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        p = self.frames(wt, *self.frame_files("one.png"))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no shots here", p.stderr)
+        self.assertEqual((p.stdout, self.shots()), ("", None))
+
+    def test_a_frame_link_is_raw_githubusercontent_for_https_and_ssh_remotes(self):
+        for url in ("https://github.com/o/r.git", "https://github.com/o/r", "git@github.com:o/r.git", "ssh://git@github.com/o/r"):
+            self.assertEqual(factory.frame_lines(url, "abc", ["a b.png"]), ["https://raw.githubusercontent.com/o/r/abc/a%20b.png"], url)
+        self.assertEqual(factory.frame_lines("/tmp/x.git", "abc", ["a.png"]), ["abc:a.png"])
+
     def test_a_stated_command_runs_in_a_shell_and_is_named_in_facts_and_comment(self):
         wt = self.task("t1")
         self.advance_main(1, "main line", "b.txt")

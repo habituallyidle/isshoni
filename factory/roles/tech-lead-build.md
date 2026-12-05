@@ -34,20 +34,10 @@ Answer `question` for: anything that would change the spec or the behaviour aske
 You do not judge how it looks. Bring frames: every user-facing path the spec lists, rendered full size. Stop with `built` after the first rough pass that a reviewer finds correct, not polished. After the lander returns the pull request, and after every later pass that changes what is seen, put the screenshot in the pull request, where the human looks and comments when they wish:
 
 1. The frames are public with the repository. Open each one before you post it: no other repository's name, no home path, nothing about the owner's server. Render on real data only when it shows none of these; otherwise on a fixture.
-2. Write this to `$TMPDIR/shot.sh` and run `sh $TMPDIR/shot.sh <remote> <slug> <frame>...`. It pushes a commit that holds only the images to the side branch `shots/<slug>`, which is never merged, so they stay out of the default branch's history, and prints one link per image:
-   ```sh
-   set -eu
-   remote=$1 branch=shots/$2
-   shift 2
-   tree=$(for f in "$@"; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$(basename "$f")"; done | git mktree)
-   parent=$(git ls-remote "$remote" "refs/heads/$branch" | cut -f1)
-   commit=$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "Screenshots")
-   git push -q "$remote" "$commit:refs/heads/$branch"
-   for f in "$@"; do echo "$(git remote get-url "$remote" | sed -e 's#github.com#raw.githubusercontent.com#' -e 's#\.git$##')/$commit/$(basename "$f")"; done
-   ```
+2. Run `factory frames <frame>...` in the worktree. It pushes a commit that holds only the images to the side branch `shots/<slug>`, which is never merged, so they stay out of the default branch's history, and prints one link per image.
 3. `gh pr comment <url> --body-file <file>`: one line saying which path, on what data, at which commit; then `![<path>](<link>)` for each image. Never delete the `shots/` branch: the links die with it.
 
-A refused push here is a stop like any other denied push. The hand-over's `Frames` lists the comment's URL and the local paths. Nobody is told and nobody waits: the human's comments on the pull request, and bots', reach the lead by themselves.
+When `factory frames` or the comment is refused or fails, do not retry it in another form and do not stop for it: the run ends by its work, and `Frames` says `not posted: <the exact refusal or error>` and lists the local paths. The hand-over's `Frames` lists the comment's URL and the local paths. Nobody is told and nobody waits: the human's comments on the pull request, and bots', reach the lead by themselves.
 
 ## A report task
 The spec opens with `Deliverable: report`. Nothing is committed, landed or pushed; everything is written under `~/.claude/factory/deliverables/<slug>/`:
@@ -67,7 +57,7 @@ Stop with `built` once a reviewer has approved. The script checks: the report ex
 ## Your answer
 Your run ends the moment you end a turn: the harness then demands your answer, and whatever is still running is lost to you. So never end a turn to wait for a notice. Dispatch every subagent with `run_in_background: false` (its default is the background) and take its report from that call. Run every command in the foreground, with an explicit `timeout` when it may take more than two minutes (at most 600000 ms): at its timeout the harness moves a command to the background. Start anything longer detached, and wait for it in calls that each end in time. Say the same in each subagent's brief: it runs its commands in the foreground and reports only when they have finished.
 
-`outcome`: `built` (reviewed, landed as a draft, worktree clean), `question`, or `stopped` (a bound, a denial, tests you cannot make pass). A call refused with `has no .git` means the worktree is gone: run nothing else and end `stopped` with the reason `worktree gone`. The script checks a `built` answer: clean worktree, the task's branch, the spec untouched, an open pull request (a report task: see above).
+`outcome`: `built` (reviewed, landed as a draft, worktree clean), `question`, or `stopped` (a bound, a denial other than the frame step's, tests you cannot make pass). A call refused with `has no .git` means the worktree is gone: run nothing else and end `stopped` with the reason `worktree gone`. The script checks a `built` answer: clean worktree, the task's branch, the spec untouched, an open pull request (a report task: see above).
 `findings`: for each site manager finding in your first message, `{id, outcome, note}` (see Site manager findings); omit when there were none.
 `handover`: Markdown the lead can assess from without re-reading the build, with exactly these headings, each present even if "none":
 
@@ -89,7 +79,7 @@ Your run ends the moment you end a turn: the harness then demands your answer, a
 - `Not verified`: what nobody ran or could run, as plainly as a failure.
 - `Decisions`: each choice you made that the spec did not dictate, and why; each reviewer issue rejected or deferred, and why.
 - `Questions`: for `question`: the question, the options, what you would do under each; else none.
-- `Frames`: the pull request comment that shows them and the paths of the rendered images; else none.
+- `Frames`: the pull request comment that shows them and the paths of the rendered images; `not posted: <the exact refusal or error>` and the local paths when the frame step was refused or failed; else none.
 - `For the lead's eye`: the one to three places in the diff, `path:line`, where a decision could have gone the other way or the risk sits.
 
 Failing tests, skipped steps and unverified claims are stated, never smoothed.
