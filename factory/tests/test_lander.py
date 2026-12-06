@@ -319,10 +319,62 @@ class MergeInOrderTests(Loop):
         self.assertIn("#1 stopped conflict: conflicts with main in a.txt (told lead)\n", out)
         self.assertEqual(self.sim.events("undo"), [("undo", 1)])
         self.assertTrue(self.sim.lead_lines()[0].startswith("LANDER: t1: #1 went back to you: it conflicts with main in a.txt."))
-        self.assertEqual([e for e in self.sim.log if e[0] in ("push", "merge", "checks")], [])
+        self.assertEqual([e for e in self.sim.log if e[0] in ("push", "merge")], [])
         self.sim.lines.clear()
         self.go("lander")
         self.assertEqual(self.sim.lines, [])
+
+    def approve_list(self, n):
+        repo = SimpleNamespace(root=ROOT, tasks=[{"path": f"{WT}/t{n}", "branch": f"worktree-t{n}"}])
+        return factory.approve_items(repo, [self.sim.listed(n)])
+
+    def test_a_handed_over_pull_request_with_a_red_check_and_no_approval_is_sent_back_and_never_offered_for_approval(self):
+        self.sim.add(1, approved=False, draft=True, behind=False, checks=[RED])
+        self.assertEqual(self.approve_list(1), [])
+        code, out, _ = self.go("lander")
+        self.assertIn("#1 stopped ci: failed or cancelled checks: test; no rerun: test double (told lead)\n", out)
+        self.assertEqual(self.sim.events("undo"), [("undo", 1)])
+        self.assertTrue(self.sim.lead_lines()[0].startswith("LANDER: t1: #1 went back to you: red checks: test https://x/run/2"))
+        self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "working")
+        self.assertEqual(self.queued("sent-back"), [
+            {"repo": ROOT, "slug": "t1", "pr": 1, "head": "h1", "step": "sent-back", "kind": "ci",
+             "text": "failed or cancelled checks: test; no rerun: test double", "told": "lead"}])
+        self.assertEqual((self.sim.pushes(), self.sim.merged, self.approve_list(1)), ([], [], []))
+
+    def test_a_red_pull_request_in_no_queue_whose_checks_are_not_failed_stops_nothing(self):
+        self.sim.add(1, approved=False, behind=False, checks=[PENDING])
+        self.sim.add(2, approved=False, behind=False, checks=[GREEN])
+        self.sim.add(3, approved=False, behind=False, checks=[None])
+        code, out, _ = self.go("lander")
+        self.assertEqual((code, self.stopped(out), self.sim.lines, self.records("queue")), (0, [], [], []))
+        self.assertEqual(self.sim.events("undo"), [])
+        self.assertEqual({r["state"] for r in factory.read_tasks(ROOT).values()}, {"handed-over"})
+
+    def test_a_red_pull_request_in_no_queue_whose_rerun_starts_is_pending_and_not_sent_back(self):
+        self.sim.add(1, approved=False, behind=False, checks=[RED])
+        self.rerun_answer = (True, "rerun: attempt 2 started", [PENDING])
+        code, out, _ = self.go("lander")
+        self.assertEqual((self.reruns, self.sim.events("undo"), self.sim.lines, self.stopped(out)), (["1"], [], [], []))
+        self.assertEqual(self.queued("rerun")[0]["text"], "rerun: attempt 2 started")
+        self.assertEqual(self.queued("sent-back"), [])
+        self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "handed-over")
+
+    def test_a_red_pull_request_in_no_queue_that_also_conflicts_is_sent_back_as_a_conflict_with_its_checks_unread(self):
+        self.sim.add(1, approved=False, behind=False, checks=[RED], conflicts=["a.txt"])
+        code, out, _ = self.go("lander")
+        self.assertIn("#1 stopped conflict: conflicts with main in a.txt (told lead)\n", out)
+        self.assertEqual((self.reruns, self.sim.events("undo"), self.sim.events("checks")), ([], [("undo", 1)], []))
+
+    def test_a_fork_pull_request_on_the_branch_of_a_handed_over_task_is_neither_read_nor_sent_back(self):
+        for label, kw in {"red": dict(checks=[RED]), "conflicting": dict(conflicts=["a.txt"])}.items():
+            with self.subTest(label):
+                self.setUp()
+                self.sim.add(1, approved=False, behind=False, **kw)
+                listed = self.sim.listed
+                self.sim.listed = lambda n: {**listed(n), "isCrossRepository": True}
+                code, out, _ = self.go("lander")
+                self.assertEqual((code, self.stopped(out), self.sim.events("checks", "undo"), self.records("queue")), (0, [], [], []))
+                self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "handed-over")
 
     def namesake_of_t1(self, **kw):
         """Pull request #2 shares the head branch of t1, whose recorded pull request is #1 (the sim lists #1 as it is)."""
@@ -334,12 +386,12 @@ class MergeInOrderTests(Loop):
 
     def test_a_pull_request_that_only_shares_the_branch_of_the_recorded_one_is_not_queued_nor_updated(self):
         code, out, _ = self.namesake_of_t1()
-        self.assertEqual((code, self.sim.log, self.sim.merged), (0, [], []))
+        self.assertEqual((code, [e for e in self.sim.log if e[0] != "checks"], self.sim.merged), (0, [], []))
         self.assertNotIn("#2", out)
 
     def test_a_conflicting_pull_request_that_only_shares_the_branch_is_not_sent_back(self):
         self.namesake_of_t1(approved=False, conflicts=["a.txt"])
-        self.assertEqual((self.sim.log, self.sim.lines, self.claude_runs()), ([], [], []))
+        self.assertEqual(([e for e in self.sim.log if e[0] != "checks"], self.sim.lines, self.claude_runs()), ([], [], []))
 
     def test_a_stacked_pull_request_in_no_queue_is_not_conflict_checked(self):
         self.sim.add(1, approved=False, behind=False)
@@ -593,6 +645,16 @@ class LineTests(Loop):
                                         "red or conflicting until then is expected, and nobody needs to act on it."])
         self.assertEqual(factory.read_tasks(ROOT)["t2"]["state"], "handed-over")
 
+    def test_a_red_pull_request_with_no_approval_behind_another_waits_and_tells_nobody(self):
+        self.handed(1, 2)
+        self.sim.add(1, approved=False, behind=False)
+        self.sim.add(2, approved=False, behind=False, checks=[RED])
+        code, out, _ = self.go("lander")
+        self.assertEqual((self.sim.lead_lines(), self.sim.events("undo"), self.queued("sent-back")), ([], [], []))
+        self.assertEqual(self.lander_json()["stopped"]["2"]["kind"], "in-line")
+        self.assertEqual(len(self.queued("in-line")), 1)
+        self.assertEqual(factory.read_tasks(ROOT)["t2"]["state"], "handed-over")
+
     def test_a_paused_front_is_skipped_and_the_next_in_line_is_sent_back(self):
         self.handed(1, 2, 3)
         self.seed("tasks", [{"repo": ROOT, "slug": "t1", "state": "blocked", "paused": True, "waits_on": ["human"], "ts": iso(NOW - 60)}])
@@ -796,6 +858,17 @@ class HoldTests(Loop):
         self.sim.lines.clear()
         self.sim.comments.clear()
         return self.go("lander", at=NOW + 120)
+
+    def test_a_red_pull_request_with_no_approval_that_not_ours_would_hold_is_sent_back_and_never_held_nor_offered_for_approval(self):
+        self.sim.add(1, behind=False, approved=False, draft=True, checks=[RED_RUN])
+        for tick in range(3):
+            code, out, _ = self.go("watch", at=NOW + 120 * tick)
+            written = json.loads(factory.repo_state(ROOT, "approve", "json").read_text())
+            self.assertEqual(written["items"], [])
+        self.assertEqual(self.queued("sent-back")[0]["kind"], "ci")
+        self.assertEqual({r["kind"] for r in self.lander_json()["stopped"].values()}, {"ci"})
+        self.assertEqual([c for c in self.sim.comments if "held" in c], [])
+        self.assertEqual(factory.read_tasks(ROOT)["t1"]["state"], "working")
 
     def test_1_a_red_check_that_fails_without_the_branch_is_held_and_not_sent_back(self):
         self.sim.add(1, behind=False, checks=[RED_RUN])

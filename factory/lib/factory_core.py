@@ -8741,9 +8741,9 @@ def held(state, stops):
     return found
 
 
-def after_red(repo, pr, stop, logs):
+def after_red(repo, pr, stop, logs, hold=True):
     """A failed-checks stop first asks `rerun_line` (once, in process): the stop becomes the polling `pending` when a re-run
-    started, else it carries the `no rerun: <why>` text after a `; `. With no re-run, a pull request not released from a hold
+    started, else it carries the `no rerun: <why>` text after a `; `. With no re-run and `hold`, a pull request not released from a hold
     that `not_ours` judges not its branch's is held: the stop is `not-ours`."""
     if stop[0] != "ci" or not stop[1].startswith("failed or cancelled checks"):
         return stop
@@ -8754,7 +8754,7 @@ def after_red(repo, pr, stop, logs):
     if started:
         log_queue(repo, pr["number"], task_slug(repo, pr), pr["headRefOid"], "rerun", text=line)
         return "pending", line
-    if str(pr["number"]) not in read_lander(repo)["unblocked"] and (hold := not_ours(repo, pr, logs)):
+    if str(pr["number"]) not in read_lander(repo)["unblocked"] and (hold := hold and not_ours(repo, pr, logs)):
         return "not-ours", hold
     return stop[0], f"{stop[1]}; {line}"
 
@@ -9643,7 +9643,7 @@ def lander_pass(repo, fallback, p, snap, line, updated):
     """One full pass over `line`: (whether a pull request merged, the stops {n: (pr, kind, line)}, the numbers in flight).
     At most one pull request is brought up to date, and none while another waits for its checks; `updated` keeps the
     tip of the default branch each one was updated against. A handed-over pull request in no queue, or one stopped
-    `unapproved`, is only checked, read-only, for a conflict."""
+    `unapproved`, is only checked, read-only, for a conflict, else for failed or cancelled checks: sent back like a queued one, never held."""
     stops, behind, logs, state = {}, [], {}, read_lander(repo)
     if gone := state["unblocked"].keys() - {str(pr["number"]) for pr in snap}:
         write_lander(repo, {**state, "unblocked": {n: r for n, r in state["unblocked"].items() if n not in gone}})
@@ -9668,9 +9668,15 @@ def lander_pass(repo, fallback, p, snap, line, updated):
     queued, declared = {pr["number"] for pr, _ in line}, read_tasks(repo.root)
     for pr in snap:
         if (pr["number"] not in queued or stops.get(pr["number"], (0, ""))[1] == "unapproved") and pr["baseRefName"] == repo.default \
-                and declared.get(task_slug(repo, pr), {}).get("state") == "handed-over" and fetched(p, pr) \
-                and (files := conflicting_files(repo, pr)):
-            stops[pr["number"]] = (pr, "conflict", f"conflicts with {repo.default} in {', '.join(files)}")
+                and not pr["isCrossRepository"] and declared.get(task_slug(repo, pr), {}).get("state") == "handed-over" and fetched(p, pr):
+            if files := conflicting_files(repo, pr):
+                stops[pr["number"]] = (pr, "conflict", f"conflicts with {repo.default} in {', '.join(files)}")
+            else:
+                red = None
+                with contextlib.suppress(NotEvaluated):  # unreadable checks stop nothing
+                    red = checks_stop(p, str(pr["number"]))
+                if red and red[1].startswith("failed or cancelled checks"):
+                    stops[pr["number"]] = (pr, *after_red(repo, pr, red, logs, hold=False))
     flight, tip = held(read_lander(repo), stops), lambda: repo.git("rev-parse", f"{repo.remote}/{repo.default}")[1].strip()
     for pr, kind in behind:
         n, files = pr["number"], conflicting_files(repo, pr)
