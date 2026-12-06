@@ -1635,7 +1635,8 @@ class FollowRebaseTests(ScratchRepoBase):
 
 
 class AttemptStackTests(unittest.TestCase):
-    """`attempt` on the bottom of a stack of three whose worktrees are all behind their rewritten heads."""
+    """`attempt` on the bottom of a stack of three whose worktrees are all behind their rewritten heads. `merge_one` gates
+    the bottom alone: a stale worktree above it is no stop."""
 
     def setUp(self):
         self.prs = [pr(1), pr(2, base="worktree-t1", sha="sha-2"), pr(3, base="worktree-t2", sha="sha-3")]
@@ -1647,10 +1648,9 @@ class AttemptStackTests(unittest.TestCase):
 
     def merge_one(self, p, pr, *_):
         self.asked += 1
-        stale = next((r for r in self.rows if r["head"] != f"sha-{r['slug'][1:]}"), None)
-        if stale is None:
+        if self.rows[0]["head"] == "sha-1":
             return ("merge", "done")
-        return ("handover", f"stack member #{stale['slug'][1:]}: task {stale['slug']}'s worktree head is not the pull request's head")
+        return ("handover", "task t1's worktree head is not the pull request's head")
 
     def level(self, repo, row):
         self.levelled.append(row["slug"])
@@ -1667,19 +1667,24 @@ class AttemptStackTests(unittest.TestCase):
         self.assertEqual(self.attempt(), ("merge", "done"))
         self.assertEqual((self.levelled, self.asked), (["t1", "t2", "t3"], 2))
 
-    def test_a_refused_member_keeps_the_stop_whose_one_line_ends_with_the_reason_and_the_others_follow(self):
-        self.refused["t2"] = "the worktree has uncommitted changes"
+    def test_the_bottom_lands_when_the_worktree_of_a_member_above_it_is_stale(self):
+        """`attempt` adds no check of its own on the members above: the gate itself is `StackMergeTests`'."""
+        self.rows[0]["head"] = "sha-1"
+        self.assertEqual(self.attempt(), ("merge", "done"))
+        self.assertEqual((self.levelled, self.asked), ([], 1))
+
+    def test_a_refused_bottom_keeps_the_stop_whose_one_line_ends_with_the_reason_and_the_others_follow(self):
+        self.refused["t1"] = "the worktree has uncommitted changes"
         kind, line = self.attempt()
         self.assertEqual((kind, self.levelled, self.asked), ("handover", ["t1", "t2", "t3"], 2))
-        self.assertEqual(line, "stack member #2: task t2's worktree head is not the pull request's head: "
-                               "the worktree has uncommitted changes")
+        self.assertEqual(line, "task t1's worktree head is not the pull request's head: the worktree has uncommitted changes")
 
     def test_a_foreign_members_reason_is_not_put_on_the_stop_of_a_member_that_was_not_levelled(self):
         self.rows[0]["phase"] = "working"
         self.refused["t2"] = "the worktree has uncommitted changes"
         kind, line = self.attempt()
         self.assertEqual((kind, self.levelled), ("handover", ["t2", "t3"]))
-        self.assertEqual(line, "stack member #1: task t1's worktree head is not the pull request's head")
+        self.assertEqual(line, "task t1's worktree head is not the pull request's head")
 
     def test_a_pull_request_in_no_stack_is_levelled_once_as_before(self):
         self.prs, self.rows = self.prs[:1], self.rows[:1]
